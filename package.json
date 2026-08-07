@@ -1,0 +1,48 @@
+{
+  "name": "pi-ultracode",
+  "version": "0.1.0",
+  "description": "Dynamic ultracodes for the Pi coding agent — orchestrate fan-out/fan-in subagent scripts with agent()/parallel()/phase()/log() and structured output.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Mark Life Ltd (https://mark-life.com)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mark-Life/pi-ultracode.git"
+  },
+  "homepage": "https://github.com/Mark-Life/pi-ultracode#readme",
+  "bugs": {
+    "url": "https://github.com/Mark-Life/pi-ultracode/issues"
+  },
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "ultracode",
+    "workflow",
+    "orchestration",
+    "agents",
+    "subagents"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "src",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "typebox": "1.1.38"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.80.2",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
