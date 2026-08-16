@@ -5,6 +5,8 @@
  * (see research doc) so runs are familiar and tooling can be ported.
  */
 
+import type { PipelineStage } from "./parallel.ts";
+
 /** Plain JSON Schema object embedded in an ultracode script. */
 export type JsonSchema = Record<string, unknown>;
 
@@ -137,6 +139,12 @@ export type UltracodeRuntimeApi = {
     tasks: Array<() => Promise<T>>,
     opts?: { failFast?: boolean },
   ) => Promise<Array<T | null>>;
+  /**
+   * Every item through every stage, no barrier between stages. A stage sees
+   * `(prevResult, originalItem, index)`; throwing or returning null/undefined
+   * drops that item to `null` and skips its remaining stages.
+   */
+  pipeline: <T>(items: readonly T[], ...stages: Array<PipelineStage<T>>) => Promise<unknown[]>;
   phase: (title: string) => void;
   log: (message: string) => void;
   args: unknown;

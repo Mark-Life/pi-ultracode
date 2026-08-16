@@ -26,7 +26,14 @@ import type {
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
-import { type PriorRun, USAGE, loadPriorRun, parseArgs, resolveScript } from "./resolve.ts";
+import {
+  type PriorRun,
+  USAGE,
+  loadPriorRun,
+  parseArgs,
+  parseRailLimits,
+  resolveScript,
+} from "./resolve.ts";
 import { createUltracodeTool } from "./tool.ts";
 import { createUltracodeBrowser } from "./viewer/browser.ts";
 import { RunTreeComponent } from "./viewer/render.ts";
@@ -132,6 +139,14 @@ const runUltracodeCommand = async (
     ui.notify(ctx, error, "error");
     return;
   }
+
+  // Before anything is spawned: a ceiling the environment states badly stops
+  // the run rather than quietly reverting to the default.
+  const limits = parseRailLimits();
+  if ("error" in limits) {
+    ui.notify(ctx, limits.error, "error");
+    return;
+  }
   if (pathArg === undefined && !resumeFrom) {
     ui.notify(ctx, USAGE, "warning");
     return;
@@ -208,6 +223,7 @@ const runUltracodeCommand = async (
     signal: controller.signal,
     replay: prior?.replay,
     resumedFrom: prior?.runId,
+    ...limits,
     emit: (line) => {
       transcript.push(line);
       const last = line.trim();

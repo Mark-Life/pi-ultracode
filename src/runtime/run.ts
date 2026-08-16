@@ -1,12 +1,16 @@
 /**
  * UltracodeRun — owns the state of one ultracode execution: phases, logs, the
  * progress timeline, usage totals, persistence, and the injected runtime API
- * (agent / parallel / phase / log).
+ * (agent / parallel / pipeline / phase / log).
  *
  * Every agent() call is journaled to `journal.jsonl` before its promise
  * resolves. When a `replay` store is supplied, a call whose content key is
  * already in that journal returns the recorded result: no permit, no child, no
  * billing — and the same line is journaled forward into this run.
+ *
+ * The hard ceilings a run is held to live in `rails.ts`. This module holds one
+ * `Rails` and asks it before every spawn and every batch; only the per-child
+ * timeout is enforced here, where the child is.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -20,7 +24,15 @@ import {
   type ReplayStore,
   safeStringify,
 } from "./journal.ts";
-import { defaultConcurrency, runBounded } from "./parallel.ts";
+import {
+  defaultConcurrency,
+  parallelArgError,
+  pipelineArgError,
+  type PipelineStage,
+  runBounded,
+  runPipeline,
+} from "./parallel.ts";
+import { RailError, type RailLimits, Rails } from "./rails.ts";
 import {
   type AgentOptions,
   type AgentProgress,
@@ -28,6 +40,7 @@ import {
   type UltracodeRunRecord,
   type UltracodeRuntimeApi,
 } from "./types.ts";
+import { assertSchemaSupported } from "./validate.ts";
 
 /** Longest gap between `run.json` writes while agents are settling. */
 const RECORD_WRITE_DEBOUNCE_MS = 1000;
@@ -47,8 +60,9 @@ const preview = (s: string, n: number): string => {
 };
 
 /**
- * A `parallel()` batch: the children started under it, plus a cancel signal so
- * a failFast rejection can kill them and stop later calls from starting.
+ * A `parallel()` or `pipeline()` batch: the children started under it, plus a
+ * cancel signal so a failFast rejection can kill them and stop later calls from
+ * starting.
  */
 interface BatchScope {
   readonly cancel: AbortController;
@@ -84,7 +98,7 @@ const createSemaphore = (limit: number) => {
 const asText = (value: unknown): string =>
   typeof value === "string" ? value : safeStringify(value, 0);
 
-export interface UltracodeRunOptions {
+export interface UltracodeRunOptions extends RailLimits {
   runId: string;
   scriptPath: string;
   cwd: string;
@@ -113,6 +127,7 @@ export class UltracodeRun {
   private writeTimer?: ReturnType<typeof setTimeout>;
   private readonly replay?: ReplayStore;
   private readonly journal: JournalWriter;
+  private readonly rails: Rails;
 
   constructor(opts: UltracodeRunOptions) {
     this.cwd = opts.cwd;
@@ -120,6 +135,14 @@ export class UltracodeRun {
     this.emit = opts.emit;
     this.semaphore = createSemaphore(opts.concurrency ?? defaultConcurrency());
     this.replay = opts.replay;
+    this.rails = new Rails({
+      runId: opts.runId,
+      emit: this.emit,
+      maxAgents: opts.maxAgents,
+      maxBatchItems: opts.maxBatchItems,
+      agentTimeoutMs: opts.agentTimeoutMs,
+      maxCost: opts.maxCost,
+    });
     this.record = {
       runId: opts.runId,
       ultracodeName: opts.runId,
@@ -185,9 +208,23 @@ export class UltracodeRun {
   };
 
   private agent = async (prompt: string, options: AgentOptions = {}): Promise<unknown> => {
+    this.rails.assertRunnable();
+    // A schema the validator cannot enforce is an author mistake, checked before
+    // a permit is taken or a `started` line is written: nothing runs for it.
+    if (options.schema) {
+      try {
+        assertSchemaSupported(options.schema);
+      } catch (error) {
+        const message = (error as Error).message;
+        this.emit(`  ✗ ${options.label ?? "agent"}  ${preview(message, 400)}`);
+        this.rails.breach(message, false);
+      }
+    }
     const scopes = batchScopes.getStore() ?? [];
     // A failFast sibling already sank this batch: start nothing new.
     if (scopes.some((scope) => scope.cancel.signal.aborted)) return null;
+
+    this.rails.assertAgentCap(this.agentSeq);
 
     const key = agentKey(prompt, options);
     const hit = this.replay?.take(key);
@@ -264,9 +301,21 @@ export class UltracodeRun {
     for (const scope of scopes) scope.children.add(child);
 
     let release: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     try {
       release = await this.semaphore.acquire();
       if (child.signal.aborted) throw new Error("canceled before start");
+      // A brake, not a guarantee: children already in flight still finish and
+      // still bill, so a wide fan-out overshoots the ceiling.
+      this.rails.assertCostBudget(this.record.totalCost);
+      if (this.rails.agentTimeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          child.abort();
+        }, this.rails.agentTimeoutMs);
+        timer.unref?.();
+      }
       this.journal.appendStarted({ key, agentIndex: index, label });
       const result = await runAgent(prompt, options, options.cwd ?? this.cwd, child.signal, onProgress);
       entry.endedAt = Date.now();
@@ -299,10 +348,26 @@ export class UltracodeRun {
       entry.endedAt = Date.now();
       entry.durationMs = entry.endedAt - (entry.startedAt ?? entry.queuedAt);
       entry.state = "failed";
-      entry.error = (error as Error).message;
-      // A cancelled call is not a result. Journaling it would make the resume
-      // of a killed run replay `null` here instead of doing the work.
-      if (!child.signal.aborted) {
+      entry.error = timedOut
+        ? `agent timed out after ${this.rails.agentTimeoutMs}ms; a plain resume replays this as null, ` +
+          "--retry-failed runs it again"
+        : (error as Error).message;
+      if (error instanceof RailError) {
+        // Not a result: journaling it would replay `null` here on the resume
+        // the message just asked for, throwing away the point of raising the
+        // ceiling.
+        this.emit(`  ✗ ${label}  ${preview(entry.error, 160)}`);
+        throw error;
+      }
+      // The child billed for the work it did before it failed. The ceiling and
+      // the run report both have to see that money.
+      this.record.totalTokens += entry.tokens ?? 0;
+      this.record.totalCost += entry.cost ?? 0;
+      this.record.totalToolCalls += entry.toolCalls ?? 0;
+      // A cancelled call is not a result: journaling it would make the resume of
+      // a killed run replay `null` instead of doing the work. A timeout is this
+      // run's verdict on that child, so it is journaled like any other failure.
+      if (!child.signal.aborted || timedOut) {
         this.journal.appendResult({
           key,
           agentIndex: index,
@@ -317,9 +382,10 @@ export class UltracodeRun {
           durationMs: entry.durationMs,
         });
       }
-      this.emit(`  ✗ ${label}  ${preview((error as Error).message, 120)}`);
+      this.emit(`  ✗ ${label}  ${preview(entry.error, 120)}`);
       return null;
     } finally {
+      if (timer) clearTimeout(timer);
       release?.();
       this.signal?.removeEventListener("abort", cancelChild);
       for (const scope of scopes) scope.children.delete(child);
@@ -331,24 +397,71 @@ export class UltracodeRun {
     tasks: Array<() => Promise<T>>,
     opts?: { failFast?: boolean },
   ): Promise<Array<T | null>> => {
+    // Raised through breach() so an enclosing batch rethrows it instead of
+    // turning the author's mistake into a `null` slot.
+    const badArgs = parallelArgError(tasks);
+    if (badArgs) this.rails.breach(badArgs, false);
+    this.rails.assertBatchSize("parallel", tasks.length);
+    const raisedBefore = this.rails.mark();
     const scope: BatchScope = { cancel: new AbortController(), children: new Set() };
     const scopes = [...(batchScopes.getStore() ?? []), scope];
-    return batchScopes.run(scopes, () =>
-      runBounded(tasks, {
-        failFast: opts?.failFast ?? false,
-        onFailFast: () => {
-          scope.cancel.abort();
-          for (const child of scope.children) child.abort();
-        },
-      }),
-    );
+    return batchScopes
+      .run(scopes, () =>
+        runBounded(tasks, {
+          failFast: opts?.failFast ?? false,
+          onFailFast: () => {
+            scope.cancel.abort();
+            for (const child of scope.children) child.abort();
+          },
+        }),
+      )
+      .then((results) => this.rails.rethrowBreach(results, raisedBefore));
+  };
+
+  /**
+   * A pipeline is a batch scope like `parallel`, so an enclosing failFast batch
+   * or an aborted run stops it from starting further stages. It has no
+   * concurrency limiter of its own: `agent()` takes the run-wide permit.
+   */
+  private pipeline = async <T>(
+    items: readonly T[],
+    ...stages: Array<PipelineStage<T>>
+  ): Promise<unknown[]> => {
+    // Raised through breach() so an enclosing batch rethrows it instead of
+    // turning the author's mistake into a `null` slot.
+    const badArgs = pipelineArgError(items, stages);
+    if (badArgs) this.rails.breach(badArgs, false);
+    this.rails.assertBatchSize("pipeline", items.length);
+    const raisedBefore = this.rails.mark();
+    const scope: BatchScope = { cancel: new AbortController(), children: new Set() };
+    const scopes = [...(batchScopes.getStore() ?? []), scope];
+    return batchScopes
+      .run(scopes, () =>
+        runPipeline(items, stages, {
+          // A rail hit inside this pipeline stops the stages that have not
+          // started. One hit earlier in the run is not this batch's business:
+          // pure stages still have work to do.
+          shouldStop: () =>
+            this.signal?.aborted === true ||
+            this.rails.raisedSince(raisedBefore) ||
+            scopes.some((s) => s.cancel.signal.aborted),
+        }),
+      )
+      .then((results) => this.rails.rethrowBreach(results, raisedBefore));
   };
 
   /** Build the globals injected into the ultracode script. */
   buildApi(args: unknown): UltracodeRuntimeApi {
     // Recorded so a resume of this run can reuse the same args.
     if (args !== undefined) this.record.args = args;
-    return { agent: this.agent, parallel: this.parallel, phase: this.phase, log: this.log, args };
+    return {
+      agent: this.agent,
+      parallel: this.parallel,
+      pipeline: this.pipeline,
+      phase: this.phase,
+      log: this.log,
+      args,
+    };
   }
 
   /** Directory holding this run's artifacts. */

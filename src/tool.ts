@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import { type ExtensionContext, defineTool } from "@earendil-works/pi-coding-agent";
+import { parseRailLimits } from "./resolve.ts";
 import { type ReplayStore, loadJournal } from "./runtime/journal.ts";
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
@@ -86,7 +87,11 @@ const PARAMS = Type.Object({
       "child agent (pass `opts.schema` as a JSON Schema to force validated JSON, " +
       "else returns text); `parallel(tasks, opts?)` runs an array of `() => Promise` with " +
       "bounded concurrency (a thrown task yields null; pass `{ failFast: true }` to reject " +
-      "on the first failure and stop scheduling); `phase(title)` marks a phase; " +
+      "on the first failure and stop scheduling); `pipeline(items, ...stages)` runs every " +
+      "item through every stage with no barrier between stages, each stage called as " +
+      "`(prevResult, originalItem, index)` (a stage that throws or returns null drops that " +
+      "item to null and skips its remaining stages; results stay in input order); " +
+      "`phase(title)` marks a phase; " +
       "`log(msg)` emits progress; `args` holds the JSON passed below. Use top-level " +
       "`await` and `return <finalValue>` — the returned value is the tool result. " +
       "agent opts: { label, phase, schema, model, effort, tools, system, agentType, cwd }.",
@@ -159,6 +164,12 @@ export const createUltracodeTool = (defaultCwd: string) =>
       const cwd = ctx.cwd ?? defaultCwd;
       const script = params.script;
 
+      // A ceiling the environment states badly stops the run before it starts.
+      const limits = parseRailLimits();
+      if ("error" in limits) {
+        return { content: [{ type: "text", text: limits.error }], details: { error: limits.error } };
+      }
+
       let meta;
       try {
         meta = extractMeta(script);
@@ -200,6 +211,7 @@ export const createUltracodeTool = (defaultCwd: string) =>
         signal: controller.signal,
         replay,
         resumedFrom: params.resumeFromRunId,
+        ...limits,
         emit: (line) => {
           transcript.push(line);
           onUpdate?.({
