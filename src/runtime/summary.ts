@@ -32,12 +32,14 @@ export const buildSummary = (
   const effectiveStatus = status === "completed" && allFailed ? "failed" : status;
   const counts =
     `${r.agentCount} agents` +
+    (agents.replayed > 0 ? ` (${agents.replayed} replayed)` : "") +
     (agents.failed > 0 ? ` (${agents.failed} failed)` : "") +
     (agents.unfinished > 0 ? ` (${agents.unfinished} unfinished)` : "");
+  const runRef = `run ${r.runId}${r.resumedFrom ? `, resumed from ${r.resumedFrom}` : ""}`;
   const header =
     `Ultracode "${r.ultracodeName}" ${effectiveStatus} — ${counts}, ` +
     `${r.totalTokens} tokens, $${r.totalCost.toFixed(4)}, ${Math.round((r.durationMs ?? 0) / 1000)}s` +
-    ` (run ${r.runId}).`;
+    ` (${runRef}).`;
   const parts = [header, "", "Progress:", transcript.join("\n").trim() || "(no output)"];
   if (allFailed) {
     parts.push("", `Error: every agent failed (${agents.total}); any result below is not backed by agent output.`);

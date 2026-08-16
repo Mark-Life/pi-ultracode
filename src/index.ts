@@ -6,6 +6,9 @@
  * phase()/log() globals that fan out child `pi` agents and fan their results
  * back in. The final returned value is injected into the conversation.
  *
+ * `--resume <runId>` re-runs a script against an earlier run's journal, so the
+ * unchanged prefix of agent calls is served from disk instead of respawned.
+ *
  * Host imports are type-only and erased at load; the single runtime dependency
  * is `typebox`, used by the tool parameter schema.
  */
@@ -23,6 +26,7 @@ import type {
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
+import { type PriorRun, USAGE, loadPriorRun, parseArgs, resolveScript } from "./resolve.ts";
 import { createUltracodeTool } from "./tool.ts";
 import { createUltracodeBrowser } from "./viewer/browser.ts";
 import { RunTreeComponent } from "./viewer/render.ts";
@@ -34,68 +38,6 @@ import {
   unregisterCancel,
   unregisterRun,
 } from "./viewer/registry.ts";
-
-const CANDIDATE_SUFFIXES = ["", ".js", ".mjs", ".ultracode.js"];
-
-const ALLOW_OUTSIDE_ENV = "PI_ULTRACODE_ALLOW_OUTSIDE";
-
-/** Real path of `p`, falling back to `p` itself when it cannot be resolved. */
-const realOrSelf = (p: string): string => {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return p;
-  }
-};
-
-/** True when `target` is a strict descendant of `root`. */
-const isInside = (root: string, target: string): boolean => {
-  const rel = path.relative(root, target);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-};
-
-/**
- * Resolve an ultracode path argument against cwd and `.pi/ultracode`. Scripts
- * run as host-privileged JavaScript, so anything resolving (through symlinks)
- * outside cwd is refused unless the caller opts in via the environment.
- */
-const resolveScriptPath = (cwd: string, arg: string): { path: string } | { error: string } => {
-  const root = realOrSelf(path.resolve(cwd));
-  const bases = [path.resolve(cwd, arg), path.resolve(cwd, ".pi", "ultracode", arg)];
-  for (const base of bases) {
-    for (const suffix of CANDIDATE_SUFFIXES) {
-      const candidate = base + suffix;
-      try {
-        if (!fs.statSync(candidate).isFile()) continue;
-      } catch {
-        continue;
-      }
-      const real = realOrSelf(candidate);
-      if (process.env[ALLOW_OUTSIDE_ENV] === "1" || isInside(root, real)) return { path: real };
-      return {
-        error:
-          `Refusing to run ${candidate}: it resolves to ${real}, outside ${root}. ` +
-          `Set ${ALLOW_OUTSIDE_ENV}=1 to allow scripts from outside the working directory.`,
-      };
-    }
-  }
-  return { error: `Ultracode script not found: ${arg}` };
-};
-
-/** Split the raw command args into a script path and optional JSON args. */
-const parseArgs = (raw: string): { pathArg: string; scriptArgs: unknown } => {
-  const trimmed = raw.trim();
-  const match = /^(\S+)\s*([\s\S]*)$/.exec(trimmed);
-  if (!match) return { pathArg: trimmed, scriptArgs: undefined };
-  const pathArg = match[1]!;
-  const rest = match[2]!.trim();
-  if (!rest) return { pathArg, scriptArgs: undefined };
-  try {
-    return { pathArg, scriptArgs: JSON.parse(rest) };
-  } catch {
-    return { pathArg, scriptArgs: rest };
-  }
-};
 
 const genRunId = (): string => `uc_${crypto.randomUUID().slice(0, 11)}`;
 
@@ -181,25 +123,40 @@ const runUltracodeCommand = async (
   ctx: ExtensionCommandContext,
 ): Promise<void> => {
   if (!args.trim()) {
-    ui.notify(ctx, "Usage: /ultracode <path> [jsonArgs]", "warning");
+    ui.notify(ctx, USAGE, "warning");
     return;
   }
 
-  const { pathArg, scriptArgs } = parseArgs(args);
-  const resolved = resolveScriptPath(ctx.cwd, pathArg);
-  if ("error" in resolved) {
-    ui.notify(ctx, resolved.error, "error");
+  const { pathArg, scriptArgs, resumeFrom, retryFailed, error } = parseArgs(args);
+  if (error) {
+    ui.notify(ctx, error, "error");
     return;
   }
-  const scriptPath = resolved.path;
+  if (pathArg === undefined && !resumeFrom) {
+    ui.notify(ctx, USAGE, "warning");
+    return;
+  }
 
-  let source: string;
-  try {
-    source = fs.readFileSync(scriptPath, "utf8");
-  } catch (e) {
-    ui.notify(ctx, `Cannot read ${scriptPath}: ${(e as Error).message}`, "error");
+  let prior: PriorRun | undefined;
+  if (resumeFrom) {
+    const loaded = loadPriorRun(ctx.cwd, resumeFrom, retryFailed);
+    if ("error" in loaded) {
+      ui.notify(ctx, loaded.error, "error");
+      return;
+    }
+    prior = loaded;
+  }
+
+  const script = resolveScript(ctx.cwd, pathArg, prior);
+  if ("error" in script) {
+    ui.notify(ctx, script.error, "error");
     return;
   }
+  if (script.note) ui.notify(ctx, script.note, "warning");
+  const scriptPath = script.path;
+  const source = script.source;
+  // A resume with no JSON tail replays the prior run's args too.
+  const effectiveArgs = scriptArgs ?? prior?.args;
 
   let meta;
   try {
@@ -214,10 +171,14 @@ const runUltracodeCommand = async (
     const phaseList = (meta.phases ?? [])
       .map((p) => `  • ${p.title}${p.detail ? ` — ${p.detail}` : ""}`)
       .join("\n");
+    const resumeLine = prior
+      ? `\nResuming ${prior.runId}: up to ${prior.loaded} journaled agent results will be reused` +
+        `${prior.skipped > 0 ? ` (${prior.skipped} unreadable lines skipped, so the replay may stop early)` : ""}.\n`
+      : "";
     const proceed = await ui.confirm(
       ctx,
       `Run ultracode: ${meta.name}?`,
-      `${meta.description}\n${phaseList ? `\nPhases:\n${phaseList}\n` : ""}\nThis spawns child pi agents and consumes tokens.`,
+      `${meta.description}\n${phaseList ? `\nPhases:\n${phaseList}\n` : ""}${resumeLine}\nThis spawns child pi agents and consumes tokens.`,
     );
     if (!proceed) {
       ui.notify(
@@ -245,6 +206,8 @@ const runUltracodeCommand = async (
     scriptPath,
     cwd: ctx.cwd,
     signal: controller.signal,
+    replay: prior?.replay,
+    resumedFrom: prior?.runId,
     emit: (line) => {
       transcript.push(line);
       const last = line.trim();
@@ -256,7 +219,11 @@ const runUltracodeCommand = async (
   run.saveScript(source);
   registerRun(run.record);
 
-  ui.notify(ctx, `▶ ${meta.name} (${run.record.runId})`, "info");
+  ui.notify(
+    ctx,
+    `▶ ${meta.name} (${run.record.runId}${prior ? `, resumed from ${prior.runId}` : ""})`,
+    "info",
+  );
 
   const widgetKey = `pi-ultracode:${run.record.runId}`;
   const useWidget = ctx.mode === "tui" && ui.hasWidget(ctx);
@@ -295,7 +262,7 @@ const runUltracodeCommand = async (
   let result: unknown;
   try {
     repaint();
-    result = await runUltracodeScript(source, run.buildApi(scriptArgs));
+    result = await runUltracodeScript(source, run.buildApi(effectiveArgs));
   } catch (e) {
     const head = controller.signal.aborted ? "aborted" : "failed";
     run.finalize(head, undefined, (e as Error).message);
@@ -394,7 +361,9 @@ const ultracodesCommand = async (args: string, ctx: ExtensionCommandContext): Pr
 
 export default function ultracode(pi: ExtensionAPI): void {
   pi.registerCommand("ultracode", {
-    description: "Run a dynamic ultracode script: /ultracode <path> [jsonArgs]",
+    description:
+      "Run a dynamic ultracode script: /ultracode <path> [jsonArgs] " +
+      "[--resume <runId>] [--retry-failed]",
     handler: (args, ctx) => runUltracodeCommand(pi, args, ctx),
   });
   pi.registerCommand("ultracodes", {

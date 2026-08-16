@@ -49,14 +49,20 @@ pi install github:Mark-Life/pi-ultracode
 ## Usage
 
 ```text
-/ultracode <path> [jsonArgs]   Run an ultracode script
-/ultracodes                    Browse runs (live + recorded)
-/ultracodes cancel [runId]     Stop a live run
+/ultracode <path> [jsonArgs]              Run an ultracode script
+/ultracode <path> --resume <runId>        Run it, reusing that run's agent results
+/ultracode --resume <runId>               Same, re-reading the script that run used
+/ultracodes                               Browse runs (live + recorded)
+/ultracodes cancel [runId]                Stop a live run
 ```
 
 `<path>` resolves against the cwd and `.pi/ultracode/`. A path that escapes the
 working directory is refused unless `PI_ULTRACODE_ALLOW_OUTSIDE=1` is set.
 Trailing JSON is parsed and exposed to the script as the `args` global.
+
+`--resume <runId>` and `--retry-failed` may sit anywhere: before the path, after
+it, or after the JSON. `--resume` without a run id is refused, so a mistyped
+resume never turns into a full live re-run. See [Resume](#resume).
 
 A run started from `/ultracode` is cancellable three ways: `/ultracodes cancel`,
 the `ctrl+shift+u` shortcut, or `c` in the `/ultracodes` overlay. Cancelling kills
@@ -66,6 +72,55 @@ in-flight children.
 /ultracode examples/smoke.ultracode.js
 /ultracode examples/bug-sweep.ultracode.js {"areas":["api","auth"]}
 ```
+
+Kill, edit, resume — the second command pays only for the agents whose prompt or
+options changed:
+
+```text
+/ultracode examples/bug-sweep.ultracode.js {"areas":["api","auth"]}   # ctrl+shift+u to stop
+/ultracode --resume uc_3f21a90c4b7 --retry-failed
+```
+
+### Resume
+
+A resume re-runs the whole script, but every `agent()` call already recorded in
+the named run's `journal.jsonl` returns its recorded result: no child process, no
+tokens, no cost. The new run gets its own runId and run dir; the prior run dir is
+only ever read.
+
+A call is matched by content: `sha256` of the prompt plus `schema`, `model`,
+`agentType`, `tools`, `system`, `effort` and `cwd`. `label` and `phase` are
+display-only, so renaming a call keeps its result. `tools` is normalized first,
+so `"a,b"` and `["a","b"]` match.
+
+Replay is prefix-only. The first call with no match closes the journal —
+everything after it runs live. Under a content key, an unchanged call downstream
+of a changed one would otherwise be served a result computed from input that no
+longer exists.
+
+Results for one key form a queue. Two calls that share a key are interchangeable,
+but the queue is filled in completion order and drained in call order, so the
+label and timings shown for a replayed call can belong to a sibling call.
+
+Failed calls replay as failures, so a dead agent is not silently re-billed. Pass
+`--retry-failed` to run those live instead; their slot in the queue is kept, so
+every successful call after them still replays.
+
+A cancelled call is never journaled. Kill a run and the agents that were in
+flight or still queued are simply absent from the journal, so the resume redoes
+them.
+
+An unknown runId, a run with no journal, or a journal with nothing left to reuse
+is refused rather than run live, because a resume that quietly spawns everything
+again is a billing surprise.
+
+Without a path, the script is re-read from the prior run's recorded `scriptPath`,
+falling back to the `script.js` copy in its run dir (you get a notify line when
+that happens). Without a JSON tail, the prior run's `args` are reused.
+
+The summary names both runs — `(run uc_new, resumed from uc_old)` — and counts
+replays: `12 agents (7 replayed)`. Replayed agents add nothing to the token, cost
+or tool-call totals.
 
 ## Model-authored ultracodes (the `Ultracode` tool)
 
@@ -89,6 +144,10 @@ The script runs outside the main context, streams live progress, and its `return
 value comes back as the tool result for the model to act on. `args` is exposed to
 the script as the `args` global. The tool is suppressed inside spawned child
 agents (via `PI_ULTRACODE_CHILD`) so ultracodes cannot nest into themselves.
+
+The tool result prints the runId, so the model can fix a script and call the tool
+again with `resumeFromRunId` set to that id — same replay rules as
+[Resume](#resume). `resumeRetryFailed: true` is the `--retry-failed` equivalent.
 
 To scope a session to only this tool (e.g. for testing): `pi --tools Ultracode`.
 
@@ -131,6 +190,20 @@ return { findings }
 | `log` | `(message) => void` | Appends a status line. |
 | `args` | `unknown` | The trailing JSON passed to `/ultracode`. |
 
+`Date` and `Math` are also bound, minus their clock and dice: `Date.now()`,
+`new Date()` with no arguments, `Date()` called as a function and `Math.random()`
+throw. A resume replays a script by re-running it, and a script that reads the
+clock cannot replay. Pass a timestamp through `args`, or stamp the result after
+the run. Everything else works — `new Date(ms)`, `new Date(iso)`, `Date.parse`,
+`Date.UTC`, the rest of `Math`.
+
+The guard is a `Proxy` over the injected bindings, so two details differ from the
+plain globals: patching them (`Date.now = …`, `Math.random = …`) throws instead
+of silently changing the host, and `x.constructor === Date` is false — test dates
+with `instanceof Date`. It catches accidents, not evasion: `globalThis.Date`,
+`crypto.randomUUID()`, `performance.now()` and `process.hrtime()` all still read
+live values, and any of them in a prompt makes that call miss on resume.
+
 ### `agent` options
 
 | Option | Type | Meaning |
@@ -149,8 +222,12 @@ return { findings }
 
 Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
 
-- `run.json` — run record (status, phases, per-agent progress, token/cost totals, result).
+- `run.json` — run record (status, phases, per-agent progress, token/cost totals, script args, result).
 - `script.js` — a copy of the script that ran.
+- `journal.jsonl` — one line per `agent()` call: a `started` line, then a `result`
+  line carrying the value, error, attempts, tokens, cost and duration. Written
+  with `appendFileSync` before the call's promise resolves, so a killed run keeps
+  what it finished. This is the file `--resume` reads.
 
 ## Environment variables
 
@@ -165,7 +242,9 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
 
 ## Limitations (MVP)
 
-- No resume / cached child results yet — a stopped run restarts from scratch.
+- Resume replays results, not side effects. An agent that edited files is not
+  re-run, so its edits must still be on disk for the rest of the script to see
+  them.
 - Scripts cannot `import` anything, and `export` is allowed only on `const meta`.
   Everything the script needs is a global or comes in through `args`.
 - `meta` must be a pure literal (strings, numbers, booleans, `null`, arrays,

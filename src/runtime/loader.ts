@@ -12,8 +12,12 @@
  * mistaken for code. The script still runs with the host's privileges —
  * isolation relies on ultracodes pushing side effects into spawned agents, not
  * on a hard VM boundary.
+ *
+ * `Date` and `Math` are passed in as parameters that shadow the globals; see
+ * `determinism.ts` for what those bindings refuse and why.
  */
 
+import { guardedDate, guardedMath } from "./determinism.ts";
 import type { UltracodeMeta, UltracodeRuntimeApi } from "./types.ts";
 
 // ---------------------------------------------------------------- scanner
@@ -538,6 +542,8 @@ const toRunnableBody = (source: string) => {
   return `${source.slice(0, metaExport)}      ${source.slice(metaExport + 6)}`;
 };
 
+// ------------------------------------------------------------------- runner
+
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (
   ...args: string[]
 ) => (...a: unknown[]) => Promise<unknown>;
@@ -553,9 +559,15 @@ export const runUltracodeScript = async (
   const body = toRunnableBody(source);
   let fn: (...a: unknown[]) => Promise<unknown>;
   try {
-    fn = new AsyncFunction("agent", "parallel", "phase", "log", "args", body);
+    fn = new AsyncFunction("agent", "parallel", "phase", "log", "args", "Date", "Math", body);
   } catch (e) {
-    throw new Error(`ultracode script failed to compile: ${(e as Error).message}`);
+    const message = (e as Error).message;
+    // The globals are function parameters, so redeclaring one is a SyntaxError
+    // that names the identifier but not the reason.
+    const collision = /already been declared|declare a \w+ variable twice/.test(message)
+      ? " — agent, parallel, phase, log, args, Date and Math are bound as parameters; rename your declaration."
+      : "";
+    throw new Error(`ultracode script failed to compile: ${message}${collision}`);
   }
-  return fn(api.agent, api.parallel, api.phase, api.log, api.args);
+  return fn(api.agent, api.parallel, api.phase, api.log, api.args, guardedDate, guardedMath);
 };
