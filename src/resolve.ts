@@ -1,7 +1,7 @@
 /**
  * Turning a `/ultracode` command line into something runnable.
  *
- * Two jobs. Parsing splits the raw argument string into flags, an optional
+ * Three jobs. Parsing splits the raw argument string into flags, an optional
  * script path and a JSON tail, tolerating flags before the path, after it, and
  * after the JSON. Resolution then finds the script itself: an explicit path is
  * looked up against cwd and `.pi/ultracode`, while `--resume <runId>` opens the
@@ -10,11 +10,16 @@
  * Every path that ends up executed goes through `contain` first. Scripts run as
  * host-privileged JavaScript, so a path that resolves through symlinks outside
  * cwd is refused unless the caller opts out via the environment.
+ *
+ * The third job is reading the runtime ceilings out of the environment. It sits
+ * with the entry points on purpose: a value nobody can parse must stop the run
+ * before it starts, never be dropped for a default the user did not ask for.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ReplayStore, loadJournal } from "./runtime/journal.ts";
+import type { UltracodeRunOptions } from "./runtime/run.ts";
 
 const CANDIDATE_SUFFIXES = ["", ".js", ".mjs", ".ultracode.js"];
 
@@ -197,6 +202,55 @@ export const parseArgs = (raw: string): CommandArgs => {
     return { ...parsed, error: `--retry-failed only applies to a resume.\n${USAGE}` };
   }
   return parsed;
+};
+
+/** The runtime ceilings an entry point may pass to a run. */
+export type RailLimits = Pick<
+  UltracodeRunOptions,
+  "maxAgents" | "maxBatchItems" | "agentTimeoutMs" | "maxCost"
+>;
+
+type RailEnvName =
+  | "PI_ULTRACODE_MAX_AGENTS"
+  | "PI_ULTRACODE_MAX_BATCH"
+  | "PI_ULTRACODE_AGENT_TIMEOUT_MS"
+  | "PI_ULTRACODE_MAX_COST";
+
+const RAIL_ENV: ReadonlyArray<{ key: keyof RailLimits; env: RailEnvName; whole: boolean }> = [
+  { key: "maxAgents", env: "PI_ULTRACODE_MAX_AGENTS", whole: true },
+  { key: "maxBatchItems", env: "PI_ULTRACODE_MAX_BATCH", whole: true },
+  { key: "agentTimeoutMs", env: "PI_ULTRACODE_AGENT_TIMEOUT_MS", whole: true },
+  { key: "maxCost", env: "PI_ULTRACODE_MAX_COST", whole: false },
+];
+
+/**
+ * Read the ceilings from the environment. Every unset variable leaves the
+ * runtime default in place; every unusable value is refused by name, because a
+ * ceiling someone tried to set and silently lost is worse than none.
+ */
+export const parseRailLimits = (
+  env: Record<string, string | undefined> = process.env,
+): RailLimits | { error: string } => {
+  const limits: RailLimits = {};
+  const problems: string[] = [];
+  for (const { key, env: name, whole } of RAIL_ENV) {
+    const raw = env[name]?.trim();
+    if (!raw) continue;
+    // Plain decimal only: `Number("0x10")` is 16 and `Number("1e3")` is 1000,
+    // neither of which is what someone typing them meant by a ceiling.
+    const written = whole ? /^\d+$/.test(raw) : /^\d+(\.\d+)?$|^\.\d+$/.test(raw);
+    const value = Number(raw);
+    const usable =
+      written && Number.isFinite(value) && value > 0 && (!whole || Number.isInteger(value));
+    if (!usable) {
+      problems.push(
+        `${name} must be a positive ${whole ? "whole number" : "number"}, got "${raw}"`,
+      );
+      continue;
+    }
+    limits[key] = value;
+  }
+  return problems.length > 0 ? { error: problems.join("\n") } : limits;
 };
 
 /** What a prior run left behind: its journal, its record and its run dir. */

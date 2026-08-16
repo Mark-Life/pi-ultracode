@@ -184,8 +184,9 @@ return { findings }
 
 | Global | Signature | Notes |
 | --- | --- | --- |
-| `agent` | `(prompt, options?) => Promise<result>` | Spawns one child agent. Returns parsed object when `options.schema` is set, else the final text. Resolves `null` when the child fails after retries — it does not throw. |
+| `agent` | `(prompt, options?) => Promise<result>` | Spawns one child agent. Returns parsed object when `options.schema` is set, else the final text. Resolves `null` when the child fails after retries. It throws only for a breached ceiling or a schema the runtime cannot enforce — both are the run's mistake, not the child's. |
 | `parallel` | `(tasks: Array<() => Promise<T>>) => Promise<Array<T \| null>>` | A thrown task yields `null` (so `.filter(Boolean)` works). Concurrency is capped run-wide, not per call. |
+| `pipeline` | `(items, ...stages) => Promise<unknown[]>` | Every item through every stage, no barrier between stages. A stage that throws or returns `null`/`undefined` drops that item to `null`. See [`pipeline`](#pipeline). |
 | `phase` | `(title) => void` | Marks a phase boundary in the progress timeline. |
 | `log` | `(message) => void` | Appends a status line. |
 | `args` | `unknown` | The trailing JSON passed to `/ultracode`. |
@@ -204,19 +205,91 @@ with `instanceof Date`. It catches accidents, not evasion: `globalThis.Date`,
 `crypto.randomUUID()`, `performance.now()` and `process.hrtime()` all still read
 live values, and any of them in a prompt makes that call miss on resume.
 
+### `pipeline`
+
+Two `parallel` calls in a row have a barrier between them: nothing starts stage 2
+until the slowest item finishes stage 1. `pipeline` has none — item A can be in
+stage 3 while item B is still in stage 1, so the wall clock is the slowest single
+chain, not the sum of the per-stage maxima.
+
+```js
+// Barrier: draft waits for the slowest scan, polish for the slowest draft.
+const scans = await parallel(files.map((f) => () => agent(`Scan ${f}`)))
+const drafts = await parallel(scans.map((s) => () => agent(`Draft a fix for ${s}`)))
+
+// No barrier: a quick file is being polished while a slow one is still scanned.
+const fixes = await pipeline(
+  files,
+  (file) => agent(`Scan ${file}`),
+  (scan, file) => agent(`Draft a fix for ${file}: ${scan}`),
+  (draft, file, i) => agent(`Polish ${draft}`, { label: `polish:${i}:${file}` }),
+)
+```
+
+The first stage's `prev` is the item itself; after that each stage is called as
+`(prevResult, originalItem, index)`, so a late stage can label its work without
+stage 1 threading context through its return value. Results stay in input order.
+An item that throws or returns `null`/`undefined` in some stage skips its
+remaining stages and lands as `null`; the other items keep going.
+
+There is no concurrency limiter of its own. `agent()` takes the run-wide permit,
+which is what needs bounding; a pure transform stage is free.
+
 ### `agent` options
 
 | Option | Type | Meaning |
 | --- | --- | --- |
 | `label` | `string` | Progress label, e.g. `review:auth`. |
 | `phase` | `string` | Phase grouping (defaults to current phase). |
-| `schema` | JSON Schema | Forces JSON output; parsed + validated, one corrective retry on failure. |
+| `schema` | JSON Schema | Forces JSON output; parsed + validated, one corrective retry on failure. See [Schema validation](#schema-validation). |
 | `model` | `string` | `pi --model` pattern. Defaults to Pi's default model. |
 | `effort` | `off`…`xhigh` | Mapped to `pi --thinking`. |
 | `tools` | `string[]` | `undefined` = default toolset; `[]` = `--no-tools`; non-empty = `--tools a,b`. |
 | `system` | `string` | Extra system prompt for the child. |
 | `agentType` | `string` | Named agent from `.pi/agents/<name>.md` or `~/.pi/agent/agents/<name>.md`, used as system prompt. |
 | `cwd` | `string` | Working directory for the child. |
+
+### Schema validation
+
+A schema is checked twice: the schema itself before any child is spawned, then
+the child's JSON against it. Checking runs on typebox's JSON Schema engine, so a
+plain schema object is enforced as written — tuple `items`, `oneOf`, `$ref` and
+the bounds keywords are all checked.
+
+A keyword the runtime cannot enforce throws instead of being silently ignored,
+which is what earlier versions did. Enforced:
+
+| Applies to | Keywords |
+| --- | --- |
+| any value | `type` (including `integer` and `["string","null"]` unions), `enum`, `const` |
+| objects | `properties`, `patternProperties`, `propertyNames`, `additionalProperties`, `unevaluatedProperties`, `required`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas` |
+| arrays | `items` (one schema or a tuple), `prefixItems`, `additionalItems`, `unevaluatedItems`, `contains`, `minContains`, `maxContains`, `minItems`, `maxItems`, `uniqueItems` |
+| strings | `minLength`, `maxLength`, `pattern`, `format` |
+| numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
+| composition | `allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`, `$ref` (local pointers), `$defs`, `definitions` |
+
+Ignored on purpose, because they assert nothing: `$schema`, `$comment`, `title`,
+`description`, `default`, `example`, `examples`, `deprecated`, `readOnly`,
+`writeOnly`, `contentEncoding`, `contentMediaType`.
+
+Everything else is refused by name and JSON path, up to eight problems at a time:
+
+```text
+agent() schema cannot be enforced: schema.properties.findings.items[1].type: unknown type "strng"; schema: unsupported keyword "nullable"; use type: ["<type>", "null"]
+agent() schema cannot be enforced: schema.items: expected a schema object, got string
+```
+
+That covers a keyword whose value has the wrong shape (`items: "string"` would
+switch item checking off entirely), an unknown `format`, a `$ref` that does not
+resolve or that lands on a node which is not a schema (`#/$defs` where you meant
+`#/$defs/Finding`), and any key that is not JSON Schema.
+
+The check runs before the call takes a concurrency permit, so a bad schema costs
+nothing and journals nothing. It **throws** out of `agent()` rather than
+resolving `null`: an unenforceable schema is an author mistake, and a fan-out of
+500 would otherwise report 500 identical failures instead of stopping at the
+first. Inside a `parallel()`/`pipeline()` batch the batch rejects once its
+siblings settle.
 
 ## Artifacts
 
@@ -240,6 +313,57 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
   `Ultracode` tool inside them to prevent recursive ultracode launches. Not meant to be set
   by hand.
 
+### Rails
+
+Four ceilings bound a run. The runtime enforces them, not the script author.
+
+| Rail | Default | Option | Env |
+| --- | --- | --- | --- |
+| Agents per run | 1000 | `maxAgents` | `PI_ULTRACODE_MAX_AGENTS` |
+| Items per `parallel`/`pipeline` call | 4096 | `maxBatchItems` | `PI_ULTRACODE_MAX_BATCH` |
+| Wall clock per child | off | `agentTimeoutMs` | `PI_ULTRACODE_AGENT_TIMEOUT_MS` |
+| Run cost, USD | off | `maxCost` | `PI_ULTRACODE_MAX_COST` |
+
+An env value that is not a positive number stops the run before it starts
+(`PI_ULTRACODE_MAX_AGENTS must be a positive whole number, got "x"`). A ceiling
+someone tried to set and silently lost is worse than no ceiling. Unset leaves the
+default; `PI_ULTRACODE_MAX_COST` takes decimals, the other three whole numbers.
+
+The agent cap and the cost ceiling **throw** out of `agent()` rather than
+resolving `null`, so the script stops instead of building a half result out of
+nulls. Hit inside a `parallel()`/`pipeline()` batch, the batch rejects once its
+siblings settle. Replayed calls count toward `maxAgents` — they are still calls
+the script made — but never toward cost, since they cost nothing.
+
+The cost ceiling is a brake, not a guarantee. It is checked before each spawn
+against what the run has billed so far — money spent by children that failed
+included, since a failed child still bills — so it refuses the next child rather
+than refunding the current one, and a wide fan-out already in flight overshoots.
+
+The ceiling is per run. A resume starts a fresh budget, because replayed calls
+cost nothing and are not charged against it, so a chain of four resumes under a
+$10 ceiling can spend $40 in total. Watch the total in `run.json`, not the
+ceiling, if that matters.
+
+The batch cap is an error at the call site, never a silent truncation, and it
+reaches the script from inside a batch too:
+
+```text
+parallel() received 5000 items; the limit is 4096. Chunk the work, or raise PI_ULTRACODE_MAX_BATCH.
+```
+
+A timed-out child is an ordinary agent failure: it resolves `null` and is
+journaled as failed, so a plain resume replays it as `null` and `--retry-failed`
+runs it again. Raising `PI_ULTRACODE_AGENT_TIMEOUT_MS` alone does not re-run it —
+the journal still serves the recorded `null`, which is why the error says so.
+
+Hitting a rail is recoverable. The journal already holds everything paid for, so
+raise the limit and resume — the error says so:
+
+```text
+run cost ceiling reached ($10.02 of $10.00 limit); raise PI_ULTRACODE_MAX_COST and resume with /ultracode <script> --resume uc_3f21a90c4b7 to keep the finished work (the ceiling is per run: a resume starts a fresh budget)
+```
+
 ## Limitations (MVP)
 
 - Resume replays results, not side effects. An agent that edited files is not
@@ -253,9 +377,9 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
 - The script transform is string-level (not a full AST), and the script runs with
   the host's privileges — isolation relies on pushing side effects into spawned
   agents.
-- Schema validation covers a practical JSON-Schema subset (object/array/string/
-  number/integer/boolean/null, `required`, `properties`, `items`, `enum`,
-  `additionalProperties: false`).
+- Schemas are enforced, not approximated, but references must be local JSON
+  pointers: no remote `$ref`, no `$id`/`$anchor`. See
+  [Schema validation](#schema-validation).
 
 ## License
 

@@ -3,7 +3,7 @@
  *
  * An ultracode is an ES-module-flavored script that declares `export const meta`
  * and uses top-level `await` + `return` with injected globals (agent, parallel,
- * phase, log, args). We read meta with a static literal parser (never by
+ * pipeline, phase, log, args). We read meta with a static literal parser (never by
  * evaluating it), then run the body inside an AsyncFunction with those globals
  * bound.
  *
@@ -533,7 +533,7 @@ const toRunnableBody = (source: string) => {
     if (after === "(") continue;
     throw new Error(
       `ultracode scripts cannot \`import\` (line ${lineOf(source, at)}). ` +
-        "They run as a single function body with only the injected globals (agent, parallel, phase, log, args) in scope. " +
+        "They run as a single function body with only the injected globals (agent, parallel, pipeline, phase, log, args) in scope. " +
         "Inline what you need, or have a spawned agent do the work.",
     );
   }
@@ -559,15 +559,36 @@ export const runUltracodeScript = async (
   const body = toRunnableBody(source);
   let fn: (...a: unknown[]) => Promise<unknown>;
   try {
-    fn = new AsyncFunction("agent", "parallel", "phase", "log", "args", "Date", "Math", body);
+    fn = new AsyncFunction(
+      "agent",
+      "parallel",
+      "pipeline",
+      "phase",
+      "log",
+      "args",
+      "Date",
+      "Math",
+      body,
+    );
   } catch (e) {
     const message = (e as Error).message;
-    // The globals are function parameters, so redeclaring one is a SyntaxError
-    // that names the identifier but not the reason.
-    const collision = /already been declared|declare a \w+ variable twice/.test(message)
-      ? " — agent, parallel, phase, log, args, Date and Math are bound as parameters; rename your declaration."
+    // The globals are function parameters, so redeclaring one with let, const or
+    // class is a SyntaxError that names the identifier but not the reason. `var`
+    // and `function` are legal redeclarations: they shadow the global silently
+    // and the script fails later, or not at all.
+    const collision = /already been declared|declare a (?:\w+ )?(?:variable|class) twice/.test(message)
+      ? " — agent, parallel, pipeline, phase, log, args, Date and Math are bound as parameters; rename your declaration."
       : "";
     throw new Error(`ultracode script failed to compile: ${message}${collision}`);
   }
-  return fn(api.agent, api.parallel, api.phase, api.log, api.args, guardedDate, guardedMath);
+  return fn(
+    api.agent,
+    api.parallel,
+    api.pipeline,
+    api.phase,
+    api.log,
+    api.args,
+    guardedDate,
+    guardedMath,
+  );
 };

@@ -16,7 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { type ValidationResult, validate } from "./validate.ts";
+import { assertSchemaSupported, type ValidationResult, validate } from "./validate.ts";
 import { type AgentOptions, type AgentUsage, emptyUsage, type JsonSchema } from "./types.ts";
 
 /** Live progress signalled while a child runs. */
@@ -270,17 +270,22 @@ const spawnOnce = async (
         env: { ...process.env, PI_ULTRACODE_CHILD: "1" },
       });
 
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const kill = () => {
         aborted = true;
         proc.kill("SIGTERM");
-        setTimeout(() => {
-          if (!proc.killed) proc.kill("SIGKILL");
+        // `proc.killed` only says a signal was delivered — it is already true
+        // here — so escalation has to ask whether the child actually died.
+        killTimer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
         }, 4000);
+        killTimer.unref?.();
       };
 
       const settle = (exitCode: number): void => {
         if (settled) return;
         settled = true;
+        if (killTimer) clearTimeout(killTimer);
         signal?.removeEventListener("abort", kill);
         resolve({ messages, usage, toolCalls, exitCode, stderr });
       };
@@ -381,6 +386,9 @@ export const runAgent = async (
   onProgress?: (patch: AgentProgressPatch) => void,
 ): Promise<AgentRunResult> => {
   if (!prompt.trim()) throw new Error("agent() requires a non-empty prompt");
+  // Before anything is spawned: a schema the validator cannot enforce is an
+  // author error, and paying for a child to discover it helps nobody.
+  if (options.schema) assertSchemaSupported(options.schema);
   const spec = buildSpec(options, defaultCwd);
   const basePrompt = options.schema ? `${prompt}${schemaInstruction(options.schema)}` : prompt;
 
