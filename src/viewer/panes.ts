@@ -31,6 +31,8 @@ type PaneOpts = {
   selectedAgent?: number;
   focusedPane?: "phases" | "agents";
   interactive?: boolean;
+  /** Show the cancel key in the footer hint (run is still stoppable). */
+  cancellable?: boolean;
   agentWindow?: number;
   phaseWindow?: number;
 };
@@ -316,10 +318,11 @@ export const renderUltracodePanes = (
 
   const footer: string[] = [];
   if (opts?.interactive) {
-    const text =
+    const nav =
       opts.focusedPane === "agents"
-        ? "↑↓ agent · ← phases · enter detail · esc close"
-        : "↑↓ phase · → agents · enter detail · esc close";
+        ? "↑↓ agent · ← phases · enter detail"
+        : "↑↓ phase · → agents · enter detail";
+    const text = `${nav}${opts.cancellable ? " · c cancel" : ""} · esc close`;
     footer.push(theme.fg("muted", clip(text, width)));
   }
 

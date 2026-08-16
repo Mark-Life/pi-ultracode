@@ -24,12 +24,12 @@ Both share the same runtime, globals, persistence, and progress streaming.
 
 ## How it works
 
-An ultracode's body runs inside an async function with only the ultracode globals
+An ultracode's body runs inside an async function with the ultracode globals
 bound. Each `agent()` call spawns an isolated `pi --mode json -p --no-session`
 subprocess, streams its JSON event log, and returns the final answer (parsed +
-schema-validated when a schema is given). The script itself has no special
-powers — all side effects happen inside spawned agents, which run with their own
-tools and permissions. Child agents are spawned with `PI_ULTRACODE_CHILD=1`,
+schema-validated when a schema is given). The script is **not** sandboxed: it runs
+with the host process's privileges and can reach anything Node can. Read a script
+before you run it. Child agents are spawned with `PI_ULTRACODE_CHILD=1`,
 which suppresses the `Ultracode` tool inside them so an ultracode cannot recursively
 launch more ultracodes.
 
@@ -50,11 +50,17 @@ pi install github:Mark-Life/pi-ultracode
 
 ```text
 /ultracode <path> [jsonArgs]   Run an ultracode script
-/ultracodes                    List recorded runs
+/ultracodes                    Browse runs (live + recorded)
+/ultracodes cancel [runId]     Stop a live run
 ```
 
-`<path>` resolves against the cwd and `.pi/ultracode/`. Trailing JSON is parsed
-and exposed to the script as the `args` global.
+`<path>` resolves against the cwd and `.pi/ultracode/`. A path that escapes the
+working directory is refused unless `PI_ULTRACODE_ALLOW_OUTSIDE=1` is set.
+Trailing JSON is parsed and exposed to the script as the `args` global.
+
+A run started from `/ultracode` is cancellable three ways: `/ultracodes cancel`,
+the `ctrl+shift+u` shortcut, or `c` in the `/ultracodes` overlay. Cancelling kills
+in-flight children.
 
 ```text
 /ultracode examples/smoke.ultracode.js
@@ -119,8 +125,8 @@ return { findings }
 
 | Global | Signature | Notes |
 | --- | --- | --- |
-| `agent` | `(prompt, options?) => Promise<result>` | Spawns one child agent. Returns parsed object when `options.schema` is set, else the final text. |
-| `parallel` | `(tasks: Array<() => Promise<T>>) => Promise<Array<T \| null>>` | Bounded concurrency. A thrown task yields `null` (so `.filter(Boolean)` works). |
+| `agent` | `(prompt, options?) => Promise<result>` | Spawns one child agent. Returns parsed object when `options.schema` is set, else the final text. Resolves `null` when the child fails after retries — it does not throw. |
+| `parallel` | `(tasks: Array<() => Promise<T>>) => Promise<Array<T \| null>>` | A thrown task yields `null` (so `.filter(Boolean)` works). Concurrency is capped run-wide, not per call. |
 | `phase` | `(title) => void` | Marks a phase boundary in the progress timeline. |
 | `log` | `(message) => void` | Appends a status line. |
 | `args` | `unknown` | The trailing JSON passed to `/ultracode`. |
@@ -148,7 +154,10 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
 
 ## Environment variables
 
-- `PI_ULTRACODE_NO_CONFIRM=1` — skip the `/ultracode` pre-run confirmation prompt (for automation).
+- `PI_ULTRACODE_NO_CONFIRM=1` — skip the `/ultracode` pre-run confirmation prompt. The
+  prompt fails closed: a host with no confirm dialog refuses the run until this is set.
+- `PI_ULTRACODE_ALLOW_OUTSIDE=1` — allow `/ultracode` to run a script from outside the
+  working directory. Off by default, symlinks included.
 - `PI_ULTRACODE_BIN=<path>` — override the `pi` binary used to spawn child agents.
 - `PI_ULTRACODE_CHILD=1` — set automatically on spawned child agents; suppresses the
   `Ultracode` tool inside them to prevent recursive ultracode launches. Not meant to be set
@@ -156,11 +165,15 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
 
 ## Limitations (MVP)
 
-- Concurrency is bounded **per `parallel()` call**, not globally across the run.
 - No resume / cached child results yet — a stopped run restarts from scratch.
-- The script transform is string-level (not a full AST); `meta` must be a pure
-  object literal, and the script runs with the host's privileges (isolation
-  relies on pushing side effects into spawned agents).
+- Scripts cannot `import` anything, and `export` is allowed only on `const meta`.
+  Everything the script needs is a global or comes in through `args`.
+- `meta` must be a pure literal (strings, numbers, booleans, `null`, arrays,
+  objects). It is parsed, never evaluated, so it cannot run code before you
+  confirm the run.
+- The script transform is string-level (not a full AST), and the script runs with
+  the host's privileges — isolation relies on pushing side effects into spawned
+  agents.
 - Schema validation covers a practical JSON-Schema subset (object/array/string/
   number/integer/boolean/null, `required`, `properties`, `items`, `enum`,
   `additionalProperties: false`).

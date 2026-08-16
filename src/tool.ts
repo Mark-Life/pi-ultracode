@@ -17,7 +17,12 @@ import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
 import type { UltracodeRunRecord } from "./runtime/types.ts";
 import { RunTreeComponent } from "./viewer/render.ts";
-import { registerRun, unregisterRun } from "./viewer/registry.ts";
+import {
+  registerCancel,
+  registerRun,
+  unregisterCancel,
+  unregisterRun,
+} from "./viewer/registry.ts";
 
 /** Per-row render state stashed on `ctx.state` (persists across re-renders). */
 type RenderState = {
@@ -34,9 +39,9 @@ const isRunRecord = (d: unknown): d is UltracodeRunRecord =>
   "runId" in d &&
   Array.isArray((d as { progress?: unknown }).progress);
 
-/** Tail/cap tuning per expand state: fuller tree expanded, compact when collapsed. */
-const treeOpts = (expanded: boolean): { tail: number; maxAgentsPerPhase: number } =>
-  expanded ? { tail: 8, maxAgentsPerPhase: 24 } : { tail: 2, maxAgentsPerPhase: 6 };
+/** Tree density per expand state: fuller when expanded, compact when collapsed. */
+const treeOpts = (expanded: boolean) =>
+  expanded ? { maxAgentsPerPhase: 24 } : { maxAgentsPerPhase: 6 };
 
 const genRunId = (): string => `uc_${crypto.randomUUID().slice(0, 11)}`;
 
@@ -92,6 +97,9 @@ export const createUltracodeTool = (defaultCwd: string) =>
     parameters: PARAMS,
     executionMode: "sequential",
     execute: async (_toolCallId, params, signal, onUpdate, ctx: ExtensionContext) => {
+      // The script is host-privileged JavaScript. Its only approval gate is pi's
+      // own tool-approval prompt, which shows the script before this runs; the
+      // tool deliberately raises no second confirmation of its own.
       const cwd = ctx.cwd ?? defaultCwd;
       const script = params.script;
 
@@ -103,12 +111,21 @@ export const createUltracodeTool = (defaultCwd: string) =>
         return { content: [{ type: "text", text: msg }], details: { error: msg } };
       }
 
+      // Own controller, following the host signal when there is one, so
+      // `/ultracodes cancel` and the overlay can stop a tool-driven run too.
+      const runId = genRunId();
+      const controller = new AbortController();
+      const onHostAbort = (): void => controller.abort(signal?.reason);
+      if (signal?.aborted) controller.abort(signal.reason);
+      else signal?.addEventListener("abort", onHostAbort, { once: true });
+      registerCancel(runId, () => controller.abort(new Error("canceled by user")));
+
       const transcript: string[] = [];
       const run = new UltracodeRun({
-        runId: genRunId(),
+        runId,
         scriptPath: "<inline>",
         cwd,
-        signal,
+        signal: controller.signal,
         emit: (line) => {
           transcript.push(line);
           onUpdate?.({
@@ -123,16 +140,20 @@ export const createUltracodeTool = (defaultCwd: string) =>
 
       try {
         const result = await runUltracodeScript(script, run.buildApi(params.args));
-        run.finalize("completed", result);
-        const text = buildSummary(run, transcript, "completed", result);
+        // Agents fail soft, so a cancelled run still returns a value: the signal
+        // decides the status, not the absence of a throw.
+        const status = controller.signal.aborted ? "aborted" : "completed";
+        run.finalize(status, result);
+        const text = buildSummary(run, transcript, status, result);
         return { content: [{ type: "text", text }], details: run.record };
       } catch (e) {
-        const aborted = signal?.aborted;
-        const status = aborted ? "aborted" : "failed";
+        const status = controller.signal.aborted ? "aborted" : "failed";
         run.finalize(status, undefined, (e as Error).message);
         const text = buildSummary(run, transcript, status, undefined, (e as Error).message);
         return { content: [{ type: "text", text }], details: run.record };
       } finally {
+        signal?.removeEventListener("abort", onHostAbort);
+        unregisterCancel(runId);
         unregisterRun(run.record.runId);
       }
     },

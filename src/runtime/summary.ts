@@ -8,6 +8,14 @@
 
 import type { UltracodeRun } from "./run.ts";
 
+const asJson = (value: unknown): string => {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch (e) {
+    return `(result could not be serialized: ${(e as Error).message})`;
+  }
+};
+
 /** Compose a compact, model-readable summary of an ultracode run. */
 export const buildSummary = (
   run: UltracodeRun,
@@ -17,14 +25,26 @@ export const buildSummary = (
   error?: string,
 ): string => {
   const r = run.record;
+  const agents = run.agentOutcomes();
+  // Agents fail soft (agent() resolves null), so a script can run to the end with
+  // nothing usable behind it. Report that as failed rather than completed.
+  const allFailed = agents.total > 0 && agents.done === 0;
+  const effectiveStatus = status === "completed" && allFailed ? "failed" : status;
+  const counts =
+    `${r.agentCount} agents` +
+    (agents.failed > 0 ? ` (${agents.failed} failed)` : "") +
+    (agents.unfinished > 0 ? ` (${agents.unfinished} unfinished)` : "");
   const header =
-    `Ultracode "${r.ultracodeName}" ${status} — ${r.agentCount} agents, ` +
+    `Ultracode "${r.ultracodeName}" ${effectiveStatus} — ${counts}, ` +
     `${r.totalTokens} tokens, $${r.totalCost.toFixed(4)}, ${Math.round((r.durationMs ?? 0) / 1000)}s` +
     ` (run ${r.runId}).`;
   const parts = [header, "", "Progress:", transcript.join("\n").trim() || "(no output)"];
+  if (allFailed) {
+    parts.push("", `Error: every agent failed (${agents.total}); any result below is not backed by agent output.`);
+  }
   if (error) parts.push("", `Error: ${error}`);
   if (result !== undefined) {
-    const json = JSON.stringify(result, null, 2);
+    const json = asJson(result);
     parts.push(
       "",
       "Result:",

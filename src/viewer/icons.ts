@@ -88,5 +88,8 @@ export const runStatusIcon = (
     case "failed":
     case "aborted":
       return theme.fg("error", "✗");
+    default:
+      // Unknown status (older/corrupt run.json): visible, never mistaken for success.
+      return theme.fg("warning", "?");
   }
 };
