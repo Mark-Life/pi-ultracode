@@ -17,6 +17,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentProgressPatch, runAgent } from "./agent.ts";
+import { activeBackendName } from "./backends/index.ts";
+import { BackendTransportError, type BackendName } from "./backends/types.ts";
 import {
   agentKey,
   type JournalWriter,
@@ -110,6 +112,13 @@ export interface UltracodeRunOptions extends RailLimits {
   replay?: ReplayStore;
   /** Run id the journal came from, recorded for the summary. */
   resumedFrom?: string;
+  /**
+   * Transport for this run's children. Entry points pass what they parsed out
+   * of the environment; left out, the same environment is read here. Whatever
+   * it resolves to is what every child of this run uses, so the record never
+   * claims a backend the children did not use.
+   */
+  backend?: BackendName;
 }
 
 export class UltracodeRun {
@@ -128,9 +137,12 @@ export class UltracodeRun {
   private readonly replay?: ReplayStore;
   private readonly journal: JournalWriter;
   private readonly rails: Rails;
+  /** Transport every child of this run goes through, resolved once. */
+  private readonly backend: BackendName;
 
   constructor(opts: UltracodeRunOptions) {
     this.cwd = opts.cwd;
+    this.backend = opts.backend ?? activeBackendName();
     this.signal = opts.signal;
     this.emit = opts.emit;
     this.semaphore = createSemaphore(opts.concurrency ?? defaultConcurrency());
@@ -155,6 +167,7 @@ export class UltracodeRun {
       totalToolCalls: 0,
       logs: [],
       progress: [],
+      backend: this.backend,
     };
     if (opts.resumedFrom) this.record.resumedFrom = opts.resumedFrom;
     this.journal = openJournal(path.join(this.runDir(), "journal.jsonl"), (message) =>
@@ -317,7 +330,8 @@ export class UltracodeRun {
         timer.unref?.();
       }
       this.journal.appendStarted({ key, agentIndex: index, label });
-      const result = await runAgent(prompt, options, options.cwd ?? this.cwd, child.signal, onProgress);
+      const cwd = options.cwd ?? this.cwd;
+      const result = await runAgent(prompt, options, cwd, child.signal, onProgress, this.backend);
       entry.endedAt = Date.now();
       entry.durationMs = entry.endedAt - (entry.startedAt ?? entry.queuedAt);
       entry.state = "done";
@@ -367,7 +381,10 @@ export class UltracodeRun {
       // A cancelled call is not a result: journaling it would make the resume of
       // a killed run replay `null` instead of doing the work. A timeout is this
       // run's verdict on that child, so it is journaled like any other failure.
-      if (!child.signal.aborted || timedOut) {
+      // A transport that never ran the child says nothing about it either — the
+      // resume after switching backend has to run it, not replay a `null`.
+      const transportFailed = error instanceof BackendTransportError;
+      if ((!child.signal.aborted || timedOut) && !transportFailed) {
         this.journal.appendResult({
           key,
           agentIndex: index,

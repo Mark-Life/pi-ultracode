@@ -25,9 +25,11 @@ Both share the same runtime, globals, persistence, and progress streaming.
 ## How it works
 
 An ultracode's body runs inside an async function with the ultracode globals
-bound. Each `agent()` call spawns an isolated `pi --mode json -p --no-session`
-subprocess, streams its JSON event log, and returns the final answer (parsed +
-schema-validated when a schema is given). The script is **not** sandboxed: it runs
+bound. Each `agent()` call runs one isolated child — by default a
+`pi --mode json -p --no-session` subprocess — streams its JSON event log, and
+returns the final answer (parsed + schema-validated when a schema is given).
+There is a faster in-process child too, see [Backends](#backends).
+The script is **not** sandboxed: it runs
 with the host process's privileges and can reach anything Node can. Read a script
 before you run it. Child agents are spawned with `PI_ULTRACODE_CHILD=1`,
 which suppresses the `Ultracode` tool inside them so an ultracode cannot recursively
@@ -302,13 +304,88 @@ Each run is recorded under `.pi/ultracode/runs/uc_<id>/`:
   with `appendFileSync` before the call's promise resolves, so a killed run keeps
   what it finished. This is the file `--resume` reads.
 
+## Backends
+
+Child agents run through one of two transports. `spawn` is the default; `sdk`
+is about 3x faster per child and opt-in.
+
+| Backend | A child is | Per child, warm |
+| --- | --- | --- |
+| `spawn` (default) | a `pi --mode json -p --no-session` subprocess | 5.84-6.05 s |
+| `sdk` | an in-process pi session inside a worker thread | 1.69-1.80 s |
+
+Same machine, same model, same prompt. The gap is startup: the subprocess
+re-reads settings and re-discovers packages and extensions for every child. Over
+a 100-agent run that is minutes of pure boot.
+
+Opt in for a session:
+
+```bash
+PI_ULTRACODE_BACKEND=sdk pi
+```
+
+A value that is neither `spawn` nor `sdk` stops the run before any child starts
+(`PI_ULTRACODE_BACKEND must be one of spawn, sdk, got "x"`). The transport that
+ran is recorded in `run.json` and named in the summary header —
+`(run uc_3f21a90c4b7, sdk backend)` — so a reader can tell which one produced a
+run.
+
+`spawn` stays the default while the SDK path burns in. It is faster and better
+typed, but it has not yet carried a wide fan-out inside a live TUI.
+
+### `sdk` needs a node host
+
+On bun, `sdk` falls back to `spawn` and you get one warning line per run (in the
+transcript and as a notification), not one per child. bun ignores the worker's
+`stdout`/`stderr` capture options — `worker.stdout` is `null` — so anything a
+child printed would land in your terminal and corrupt the TUI. The check reads
+the host runtime, not the platform, so bun on Linux falls back too.
+
+### Caveats for `sdk`
+
+**A worker crash fails every child in that worker.** One worker serves every
+child sharing a cwd, so a crash takes down its siblings with it. They become
+ordinary agent failures (`null`), the script keeps running, and the journal still
+holds everything already finished — raise nothing, just resume. A cancelled child
+that does not stop within 5 s also costs the worker; the reason lands in the
+transcript.
+
+**Project trust is not resolved per cwd.** An SDK session trusts the directory it
+is handed, so `agent(prompt, { cwd })` pointed at an unfamiliar project loads
+that project's `.pi/extensions/` without asking. Point children at code you
+trust. The worker's output capture covers `process.stdout` and `process.stderr`
+inside the thread — a child's `console.log` is captured — but not the file
+descriptors themselves, so a project extension writing to fd 1 directly still
+reaches your terminal. Same trust boundary, same answer.
+
+**A worker is retired after a couple of idle seconds.** Children of one run
+share it; a script that pauses longer than that between agents pays the worker
+start again (about 300 ms). Node's stdio capture keeps a live worker's port
+referenced, so nothing else would let a non-interactive host (`pi -p`) exit.
+
+Children run the pi that loaded this extension, which is the one you are typing
+into: the worker is handed the host's own SDK path. `PI_ULTRACODE_BIN` does not
+apply to this path — there is no binary to point at.
+
+`model` patterns go through pi's own `--model` resolver, so `sonnet` means the
+same thing on both backends.
+
+The journal key does not include the backend, so a run started under `spawn`
+resumes under `sdk` and back. A recorded result is a value; which transport
+produced it does not change it. A child that died with its worker is not a
+value, so it is left out of the journal: a plain resume runs it again instead of
+replaying `null`.
+
 ## Environment variables
 
+- `PI_ULTRACODE_BACKEND=spawn|sdk` — transport for child agents. Default `spawn`.
+  See [Backends](#backends).
 - `PI_ULTRACODE_NO_CONFIRM=1` — skip the `/ultracode` pre-run confirmation prompt. The
   prompt fails closed: a host with no confirm dialog refuses the run until this is set.
 - `PI_ULTRACODE_ALLOW_OUTSIDE=1` — allow `/ultracode` to run a script from outside the
   working directory. Off by default, symlinks included.
 - `PI_ULTRACODE_BIN=<path>` — override the `pi` binary used to spawn child agents.
+  `spawn` backend only.
 - `PI_ULTRACODE_CHILD=1` — set automatically on spawned child agents; suppresses the
   `Ultracode` tool inside them to prevent recursive ultracode launches. Not meant to be set
   by hand.

@@ -5,6 +5,7 @@
  * (see research doc) so runs are familiar and tooling can be ported.
  */
 
+import type { BackendName } from "./backends/types.ts";
 import type { PipelineStage } from "./parallel.ts";
 
 /** Plain JSON Schema object embedded in an ultracode script. */
@@ -130,6 +131,8 @@ export type UltracodeRunRecord = {
   replayedAgents?: number;
   /** Script args this run was started with, so a resume can reuse them. */
   args?: unknown;
+  /** Transport its children ran through: `spawn` subprocesses or in-process `sdk` sessions. */
+  backend?: BackendName;
 };
 
 /** The globals injected into an ultracode script's scope. */

@@ -1,35 +1,31 @@
 /**
- * agent() implementation: spawn an isolated child `pi` process, stream-parse
- * its JSON event log, aggregate usage, and return the final answer.
+ * agent() policy: turn `AgentOptions` into a resolved child spec, run the child
+ * through the selected backend, then parse, validate and (once) correct its
+ * answer.
  *
- * The child runs `pi --mode json -p --no-session`, mirroring the bundled
- * subagent example. The prompt is piped on stdin and the system prompt is
- * handed over as a temp file, so neither is subject to the argv size limit and
- * neither can be mistaken for a path by the host's prompt resolver.
+ * Transport lives in `./backends/` — this module never knows whether the child
+ * was a subprocess or an in-process session.
  *
  * With a schema, the child is instructed to emit JSON only, which we parse +
  * validate (one corrective retry on failure).
  */
 
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { assertSchemaSupported, type ValidationResult, validate } from "./validate.ts";
 import { type AgentOptions, type AgentUsage, emptyUsage, type JsonSchema } from "./types.ts";
+import { activeBackend, backendFor } from "./backends/index.ts";
+import { BackendTransportError } from "./backends/types.ts";
+import type {
+  AgentProgressPatch,
+  BackendName,
+  ChildMessage,
+  ChildSpec,
+  SpawnOutcome,
+} from "./backends/types.ts";
 
-/** Live progress signalled while a child runs. */
-export interface AgentProgressPatch {
-  state?: "running" | "done" | "failed";
-  model?: string;
-  tokens?: number;
-  cost?: number;
-  toolCalls?: number;
-  lastToolName?: string;
-  /** 1-based child spawn number; > 1 means a schema retry is under way. */
-  attempt?: number;
-}
+export type { AgentProgressPatch } from "./backends/types.ts";
 
 export interface AgentRunResult {
   /** Final assistant text. */
@@ -43,36 +39,6 @@ export interface AgentRunResult {
   model?: string;
   stopReason?: string;
 }
-
-interface Message {
-  role: string;
-  content?: Array<{ type: string; text?: string; name?: string }>;
-  usage?: {
-    input?: number;
-    output?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    totalTokens?: number;
-    cost?: { total?: number };
-  };
-  model?: string;
-  stopReason?: string;
-  errorMessage?: string;
-}
-
-/** Resolve how to re-invoke pi (works for global install, bun binary, or node). */
-const getPiInvocation = (args: string[]): { command: string; args: string[] } => {
-  const override = process.env.PI_ULTRACODE_BIN;
-  if (override) return { command: override, args };
-  const current = process.argv[1];
-  const isBunVirtual = current?.startsWith("/$bunfs/root/");
-  if (current && !isBunVirtual && fs.existsSync(current)) {
-    return { command: process.execPath, args: [current, ...args] };
-  }
-  const execName = path.basename(process.execPath).toLowerCase();
-  if (!/^(node|bun)(\.exe)?$/.test(execName)) return { command: process.execPath, args };
-  return { command: "pi", args };
-};
 
 const isDirectory = (p: string): boolean => {
   try {
@@ -130,7 +96,7 @@ const loadNamedAgent = (cwd: string, name: string): NamedAgent => {
   throw new Error(`agentType "${name}" not found; searched: ${searched.join(", ")}`);
 };
 
-const finalAssistantText = (messages: Message[]): string => {
+const finalAssistantText = (messages: ChildMessage[]): string => {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]!;
     if (msg.role === "assistant" && msg.content) {
@@ -176,51 +142,20 @@ export const normalizeTools = (tools: AgentOptions["tools"]): string[] | undefin
   return undefined;
 };
 
-interface ChildSpec {
-  args: string[];
-  cwd: string;
-  /** Combined system prompt text, written to a temp file at spawn time. */
-  system?: string;
-}
-
-/** Resolve options (including any named agent) into concrete spawn inputs. */
+/** Resolve options (including any named agent) into a concrete child spec. */
 const buildSpec = (options: AgentOptions, defaultCwd: string): ChildSpec => {
   const cwd = options.cwd ?? defaultCwd;
   const named = options.agentType ? loadNamedAgent(cwd, options.agentType) : undefined;
-  const args = ["--mode", "json", "-p", "--no-session"];
-  const model = options.model ?? named?.model;
-  if (model) args.push("--model", model);
-  if (options.effort) args.push("--thinking", options.effort);
-  const tools = normalizeTools(options.tools) ?? named?.tools;
-  if (tools) {
-    if (tools.length === 0) args.push("--no-tools");
-    else args.push("--tools", tools.join(","));
-  }
   const systemParts = [named?.systemPrompt, options.system].filter(
     (part): part is string => typeof part === "string" && part.trim().length > 0,
   );
-  return { args, cwd, system: systemParts.length > 0 ? systemParts.join("\n\n") : undefined };
-};
-
-interface TempPrompt {
-  dir: string;
-  filePath: string;
-}
-
-const writeTempPrompt = (text: string): TempPrompt => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ultracode-"));
-  const filePath = path.join(dir, "system-prompt.md");
-  fs.writeFileSync(filePath, text, { encoding: "utf8", mode: 0o600 });
-  return { dir, filePath };
-};
-
-const removeTempPrompt = (temp: TempPrompt | undefined): void => {
-  if (!temp) return;
-  try {
-    fs.rmSync(temp.dir, { recursive: true, force: true });
-  } catch {
-    /* best-effort */
-  }
+  return {
+    cwd,
+    model: options.model ?? named?.model,
+    thinking: options.effort,
+    tools: normalizeTools(options.tools) ?? named?.tools,
+    system: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
+  };
 };
 
 const schemaInstruction = (schema: JsonSchema): string =>
@@ -230,148 +165,6 @@ const schemaInstruction = (schema: JsonSchema): string =>
     "No prose, no explanation, no markdown code fences.",
     `JSON Schema:\n${JSON.stringify(schema)}`,
   ].join("\n");
-
-interface SpawnOutcome {
-  messages: Message[];
-  usage: AgentUsage;
-  toolCalls: number;
-  exitCode: number;
-  stderr: string;
-}
-
-/** Spawn one child agent and resolve when it exits. */
-const spawnOnce = async (
-  prompt: string,
-  spec: ChildSpec,
-  attempt: number,
-  signal: AbortSignal | undefined,
-  onProgress: ((patch: AgentProgressPatch) => void) | undefined,
-): Promise<SpawnOutcome> => {
-  if (signal?.aborted) return { messages: [], usage: emptyUsage(), toolCalls: 0, exitCode: 1, stderr: "canceled" };
-  const temp = spec.system ? writeTempPrompt(spec.system) : undefined;
-  try {
-    const args = temp ? [...spec.args, "--append-system-prompt", temp.filePath] : spec.args;
-    return await new Promise<SpawnOutcome>((resolve) => {
-      const invocation = getPiInvocation(args);
-      const usage = emptyUsage();
-      const messages: Message[] = [];
-      let toolCalls = 0;
-      let stderr = "";
-      let buffer = "";
-      let aborted = false;
-      let settled = false;
-
-      onProgress?.({ state: "running", attempt });
-
-      const proc = spawn(invocation.command, invocation.args, {
-        cwd: spec.cwd,
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, PI_ULTRACODE_CHILD: "1" },
-      });
-
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const kill = () => {
-        aborted = true;
-        proc.kill("SIGTERM");
-        // `proc.killed` only says a signal was delivered — it is already true
-        // here — so escalation has to ask whether the child actually died.
-        killTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-        }, 4000);
-        killTimer.unref?.();
-      };
-
-      const settle = (exitCode: number): void => {
-        if (settled) return;
-        settled = true;
-        if (killTimer) clearTimeout(killTimer);
-        signal?.removeEventListener("abort", kill);
-        resolve({ messages, usage, toolCalls, exitCode, stderr });
-      };
-
-      const handleEvent = (event: { type?: string; message?: Message; messages?: Message[] }): void => {
-        if (event.type === "message_end" && event.message) {
-          const msg = event.message;
-          messages.push(msg);
-          if (msg.role === "assistant") {
-            usage.turns++;
-            const u = msg.usage;
-            if (u) {
-              usage.input += u.input ?? 0;
-              usage.output += u.output ?? 0;
-              usage.cacheRead += u.cacheRead ?? 0;
-              usage.cacheWrite += u.cacheWrite ?? 0;
-              usage.cost += u.cost?.total ?? 0;
-              // Provider total for the turn: unlike input+output it counts cache
-              // reads and writes. Summed per turn so it stays comparable with
-              // cost, which is also a per-turn sum. Falsy total means the
-              // provider omitted it, so fall back to the components.
-              usage.totalTokens +=
-                u.totalTokens ||
-                (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-            }
-            const calls = (msg.content ?? []).filter((p) => p.type === "toolCall");
-            toolCalls += calls.length;
-            const last = calls[calls.length - 1];
-            onProgress?.({
-              tokens: usage.totalTokens,
-              cost: usage.cost,
-              toolCalls,
-              model: msg.model,
-              lastToolName: last?.name,
-            });
-          }
-        } else if (event.type === "agent_end" && event.messages) {
-          // Authoritative final transcript; prefer it for text extraction.
-          messages.length = 0;
-          messages.push(...event.messages);
-        }
-      };
-
-      const processLine = (line: string): void => {
-        if (!line.trim()) return;
-        try {
-          handleEvent(JSON.parse(line));
-        } catch {
-          /* ignore non-JSON noise */
-        }
-      };
-
-      proc.stdout.on("data", (data) => {
-        buffer += data.toString();
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) processLine(line);
-      });
-      proc.stderr.on("data", (data) => {
-        stderr += data.toString();
-      });
-      proc.on("close", (code) => {
-        if (buffer.trim()) processLine(buffer);
-        settle(aborted ? 1 : (code ?? 0));
-      });
-      proc.on("error", (err) => {
-        stderr += String(err);
-        settle(1);
-      });
-
-      // The prompt travels on stdin: pi joins piped stdin into the initial
-      // message, which keeps large fan-in prompts clear of the argv limit.
-      proc.stdin.on("error", () => {
-        /* child may exit before reading the prompt */
-      });
-      proc.stdin.end(prompt, "utf8");
-
-      if (signal) {
-        if (signal.aborted) kill();
-        else signal.addEventListener("abort", kill, { once: true });
-      }
-    });
-  } finally {
-    removeTempPrompt(temp);
-  }
-};
 
 /**
  * Run a child agent for `prompt`. With `options.schema`, returns the parsed +
@@ -384,6 +177,7 @@ export const runAgent = async (
   defaultCwd: string,
   signal: AbortSignal | undefined,
   onProgress?: (patch: AgentProgressPatch) => void,
+  backend?: BackendName,
 ): Promise<AgentRunResult> => {
   if (!prompt.trim()) throw new Error("agent() requires a non-empty prompt");
   // Before anything is spawned: a schema the validator cannot enforce is an
@@ -398,7 +192,17 @@ export const runAgent = async (
 
   const attempt = async (fullPrompt: string): Promise<SpawnOutcome> => {
     attempts++;
-    const outcome = await spawnOnce(fullPrompt, spec, attempts, signal, onProgress);
+    // The caller's backend wins, so the transport a run records is the one its
+    // children used. Without one, whatever the environment says when the child
+    // actually runs (see `./backends/index.ts`).
+    const transport = backend ? backendFor(backend) : activeBackend();
+    const outcome = await transport.runChild({
+      prompt: fullPrompt,
+      spec,
+      attempt: attempts,
+      signal,
+      onProgress,
+    });
     total.input += outcome.usage.input;
     total.output += outcome.usage.output;
     total.cacheRead += outcome.usage.cacheRead;
@@ -411,12 +215,15 @@ export const runAgent = async (
   };
 
   let run = await attempt(basePrompt);
-  const fail = (reason: string): never => {
+  const fail = (reason: string, transportFailure = false): never => {
     onProgress?.({ state: "failed" });
-    throw new Error(`agent failed: ${reason}${run.stderr ? `\n${run.stderr.slice(0, 500)}` : ""}`);
+    const message = `agent failed: ${reason}${run.stderr ? `\n${run.stderr.slice(0, 500)}` : ""}`;
+    // A transport failure carries no verdict on the child, and the run needs to
+    // tell the two apart before it journals anything.
+    throw transportFailure ? new BackendTransportError(message) : new Error(message);
   };
 
-  if (run.exitCode !== 0) fail(`exit ${run.exitCode}`);
+  if (run.exitCode !== 0) fail(`exit ${run.exitCode}`, run.transportFailure);
 
   const lastAssistant = [...run.messages].reverse().find((m) => m.role === "assistant");
   if (lastAssistant?.stopReason === "error" || lastAssistant?.errorMessage) {
@@ -464,7 +271,7 @@ export const runAgent = async (
   if (parsed.error) {
     const retryPrompt = `${basePrompt}\n\n---\nYour previous reply could not be used (${parsed.error}). Reply again with ONLY valid JSON matching the schema.`;
     run = await attempt(retryPrompt);
-    if (run.exitCode !== 0) fail(`exit ${run.exitCode} on retry`);
+    if (run.exitCode !== 0) fail(`exit ${run.exitCode} on retry`, run.transportFailure);
     text = finalAssistantText(run.messages);
     parsed = tryParse();
     if (parsed.error) fail(parsed.error);
