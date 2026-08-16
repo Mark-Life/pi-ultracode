@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import { type ExtensionContext, defineTool } from "@earendil-works/pi-coding-agent";
-import { parseRailLimits } from "./resolve.ts";
+import { parseBackendChoice, parseRailLimits } from "./resolve.ts";
 import { type ReplayStore, loadJournal } from "./runtime/journal.ts";
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
@@ -170,6 +170,14 @@ export const createUltracodeTool = (defaultCwd: string) =>
         return { content: [{ type: "text", text: limits.error }], details: { error: limits.error } };
       }
 
+      // Same rule for the transport: a backend nobody can read stops the run
+      // rather than sending every child down a path the user did not pick.
+      const backend = parseBackendChoice();
+      if ("error" in backend) {
+        const msg = backend.error;
+        return { content: [{ type: "text", text: msg }], details: { error: msg } };
+      }
+
       let meta;
       try {
         meta = extractMeta(script);
@@ -211,6 +219,7 @@ export const createUltracodeTool = (defaultCwd: string) =>
         signal: controller.signal,
         replay,
         resumedFrom: params.resumeFromRunId,
+        backend: backend.backend,
         ...limits,
         emit: (line) => {
           transcript.push(line);
@@ -222,6 +231,8 @@ export const createUltracodeTool = (defaultCwd: string) =>
       });
       run.setMeta(meta);
       run.saveScript(script);
+      // Once per run, not once per child.
+      if (backend.warning) transcript.push(`  ⚠ ${backend.warning}`);
       if (resumeNote) transcript.push(resumeNote);
       registerRun(run.record);
 

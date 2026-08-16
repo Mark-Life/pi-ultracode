@@ -14,12 +14,18 @@
  * The third job is reading the runtime ceilings out of the environment. It sits
  * with the entry points on purpose: a value nobody can parse must stop the run
  * before it starts, never be dropped for a default the user did not ask for.
+ * The backend choice obeys the same rule; it is parsed next to the backends
+ * themselves and re-exported here, so an entry point reads its whole
+ * environment from one place.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ReplayStore, loadJournal } from "./runtime/journal.ts";
 import type { UltracodeRunOptions } from "./runtime/run.ts";
+
+export { BACKEND_ENV, parseBackendChoice } from "./runtime/backends/index.ts";
+export type { BackendChoice } from "./runtime/backends/index.ts";
 
 const CANDIDATE_SUFFIXES = ["", ".js", ".mjs", ".ultracode.js"];
 

@@ -31,6 +31,7 @@ import {
   USAGE,
   loadPriorRun,
   parseArgs,
+  parseBackendChoice,
   parseRailLimits,
   resolveScript,
 } from "./resolve.ts";
@@ -147,6 +148,13 @@ const runUltracodeCommand = async (
     ui.notify(ctx, limits.error, "error");
     return;
   }
+  // Same rule for the transport: a backend nobody can read stops the run rather
+  // than sending every child down a path the user did not pick.
+  const backend = parseBackendChoice();
+  if ("error" in backend) {
+    ui.notify(ctx, backend.error, "error");
+    return;
+  }
   if (pathArg === undefined && !resumeFrom) {
     ui.notify(ctx, USAGE, "warning");
     return;
@@ -223,6 +231,7 @@ const runUltracodeCommand = async (
     signal: controller.signal,
     replay: prior?.replay,
     resumedFrom: prior?.runId,
+    backend: backend.backend,
     ...limits,
     emit: (line) => {
       transcript.push(line);
@@ -233,6 +242,11 @@ const runUltracodeCommand = async (
   });
   run.setMeta(meta);
   run.saveScript(source);
+  // Once per run, not once per child.
+  if (backend.warning) {
+    transcript.push(`  ⚠ ${backend.warning}`);
+    ui.notify(ctx, backend.warning, "warning");
+  }
   registerRun(run.record);
 
   ui.notify(
