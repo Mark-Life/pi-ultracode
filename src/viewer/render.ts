@@ -15,7 +15,6 @@ const DEFAULT_AGENT_WINDOW = 12;
 
 /** Legacy options retained so existing call sites keep compiling unchanged. */
 type RenderOpts = {
-  tail?: number;
   spinnerFrame?: number;
   maxAgentsPerPhase?: number;
   agentWindow?: number;
@@ -24,8 +23,7 @@ type RenderOpts = {
 /**
  * Render the whole run record to themed, width-clipped lines (non-interactive
  * snapshot). Thin delegate to `renderUltracodePanes`; the legacy `maxAgentsPerPhase`
- * maps onto `agentWindow`, `spinnerFrame` onto the spinner, and `tail` is dropped
- * (the two-pane layout has no log tail).
+ * maps onto `agentWindow` and `spinnerFrame` onto the spinner.
  */
 export const renderRunLines = (
   record: UltracodeRunRecord,

@@ -43,6 +43,11 @@ export type AgentUsage = {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /**
+   * Tokens billed across the whole run: the provider's per-turn total summed
+   * the same way cost is. Cache reads count, so this exceeds the final context
+   * size on a cached conversation.
+   */
   totalTokens: number;
   cost: number;
   turns: number;
@@ -62,7 +67,6 @@ export const emptyUsage = (): AgentUsage => ({
 export type UltracodeMeta = {
   name: string;
   description: string;
-  whenToUse?: string;
   phases?: Array<{ title: string; detail?: string }>;
 };
 

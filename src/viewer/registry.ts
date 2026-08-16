@@ -25,3 +25,33 @@ export const listActiveRuns = (): UltracodeRunRecord[] =>
 /** Look up one live run by id. */
 export const getActiveRun = (runId: string): UltracodeRunRecord | undefined =>
   active.get(runId);
+
+/**
+ * Abort handles for runs that can still be stopped. Kept here rather than in the
+ * extension entry point so the overlay can cancel without importing it back.
+ */
+const cancellers = new Map<string, () => void>();
+
+/** Make a run cancellable. `abort` must tolerate being called more than once. */
+export const registerCancel = (runId: string, abort: () => void): void => {
+  cancellers.set(runId, abort);
+};
+
+/** Drop a run's abort handle (on finalize/cleanup). */
+export const unregisterCancel = (runId: string): void => {
+  cancellers.delete(runId);
+};
+
+/** Ids of runs that are still cancellable. */
+export const listCancellableRuns = (): string[] => [...cancellers.keys()];
+
+/** True when this run still has a live abort handle. */
+export const isCancellable = (runId: string): boolean => cancellers.has(runId);
+
+/** Abort a live run. Returns false when that run is not live. */
+export const cancelRun = (runId: string): boolean => {
+  const abort = cancellers.get(runId);
+  if (!abort) return false;
+  abort();
+  return true;
+};

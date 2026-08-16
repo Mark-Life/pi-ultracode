@@ -16,7 +16,6 @@ import {
   matchesKey,
   truncateToWidth,
   visibleWidth,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import {
   DynamicBorder,
@@ -29,7 +28,7 @@ import type {
   PhaseProgress,
   UltracodeRunRecord,
 } from "../runtime/types.ts";
-import { getActiveRun, listActiveRuns } from "./registry.ts";
+import { cancelRun, getActiveRun, isCancellable, listActiveRuns } from "./registry.ts";
 import { runStatusIcon } from "./icons.ts";
 import { box, fmtElapsed } from "./layout.ts";
 import { renderUltracodePanes } from "./panes.ts";
@@ -248,7 +247,9 @@ export class UltracodeView implements Component {
     if (matchesKey(data, "enter") && this.focusedPane === "agents" && this.phaseAgents()[this.agentIdx]) {
       this.mode = "detail";
       this.tui.requestRender();
+      return;
     }
+    if (matchesKey(data, "c") && cancelRun(this.record.runId)) this.tui.requestRender();
   }
 
   render(width: number): string[] {
@@ -268,6 +269,7 @@ export class UltracodeView implements Component {
     }
     return renderUltracodePanes(this.record, this.theme, width, {
       interactive: true,
+      cancellable: isCancellable(this.record.runId),
       selectedPhase: this.phaseIdx,
       selectedAgent: this.focusedPane === "agents" ? this.agentIdx : undefined,
       focusedPane: this.focusedPane,
@@ -363,6 +365,11 @@ export class UltracodeBrowser implements Component {
       this.tui.requestRender();
       return;
     }
+    if (matchesKey(data, "c")) {
+      const selected = this.list.getSelectedItem()?.value;
+      if (selected && cancelRun(selected)) this.tui.requestRender();
+      return;
+    }
     this.list.handleInput(data);
   }
 
@@ -379,8 +386,15 @@ export class UltracodeBrowser implements Component {
         : [this.theme.fg("muted", clip("No ultracode runs yet", inner))]),
     );
     lines.push(...this.border.render(inner));
+    const canCancel = this.runs.some((r) => isCancellable(r.runId));
     lines.push(
-      this.theme.fg("muted", clip("↑↓ select · enter open · r reload · esc close", inner)),
+      this.theme.fg(
+        "muted",
+        clip(
+          `↑↓ select · enter open · r reload${canCancel ? " · c cancel" : ""} · esc close`,
+          inner,
+        ),
+      ),
     );
     return lines;
   }

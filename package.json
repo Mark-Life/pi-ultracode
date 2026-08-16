@@ -23,7 +23,7 @@
     "subagents"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "files": [
     "src",
@@ -42,7 +42,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^0.80.2",
-    "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
+    "@types/node": "24.12.4",
+    "typescript": "^7.0.2"
   }
 }

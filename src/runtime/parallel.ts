@@ -1,61 +1,56 @@
 /**
- * Bounded-concurrency execution of async thunks, preserving input order.
+ * Ordered execution of async thunks.
+ *
+ * Concurrency is NOT capped here: the cap is a run-global semaphore held around
+ * every child spawn in `UltracodeRun.agent`, so a script that bypasses
+ * `parallel()` (e.g. `Promise.all(xs.map(x => agent(x)))`) is bounded too. This
+ * layer only preserves input order and implements `failFast`.
  */
 
 import * as os from "node:os";
 
-/** Default concurrency cap: leave headroom on the machine, never exceed 16. */
-export const defaultConcurrency = (): number => Math.max(1, Math.min(16, (os.cpus()?.length ?? 4) - 2));
+/** Default cap for the run-global semaphore: leave headroom, never exceed 16. */
+export const defaultConcurrency = () => Math.max(1, Math.min(16, (os.cpus()?.length ?? 4) - 2));
+
+export interface RunBoundedOptions {
+  failFast?: boolean;
+  /** Fired once on the first failure of a `failFast` batch, to kill work still in flight. */
+  onFailFast?: () => void;
+}
 
 /**
- * Run `tasks` with at most `concurrency` in flight. Results keep input order.
- * `onSettle` fires as each task resolves/rejects (for live progress).
+ * Run every task, keeping results in input order.
  *
  * Default (`failFast` false): reject-tolerant — a thrown task yields `null` in
  * its slot instead of rejecting the whole batch, so callers can `.filter(Boolean)`.
  *
- * `failFast` true: like `Promise.all` — reject with the first task's error and
- * stop scheduling further tasks. In-flight siblings are not force-killed (their
- * results are discarded), but no new task starts after the first failure.
+ * `failFast` true: `onFailFast` fires on the first failure (the caller uses it to
+ * kill in-flight children), the batch waits for the cancelled siblings to settle,
+ * then rejects with the first error. Waiting is what keeps the rejection free of
+ * orphaned processes.
  */
 export const runBounded = async <T>(
   tasks: Array<() => Promise<T>>,
-  concurrency: number,
-  onSettle?: (index: number, error: unknown | null) => void,
-  failFast = false,
-): Promise<Array<T | null>> => {
-  if (tasks.length === 0) return [];
-  const limit = Math.max(1, Math.min(concurrency, tasks.length));
+  opts: RunBoundedOptions = {},
+) => {
   const results: Array<T | null> = new Array(tasks.length).fill(null);
-  let next = 0;
-  let aborted = false;
+  if (tasks.length === 0) return results;
+  const { failFast = false, onFailFast } = opts;
+  const failures: unknown[] = [];
 
-  const worker = async (): Promise<void> => {
-    while (true) {
-      if (aborted) return;
-      const index = next++;
-      if (index >= tasks.length) return;
+  await Promise.all(
+    tasks.map(async (task, index) => {
       try {
-        const value = await tasks[index]!();
-        if (aborted) return;
-        results[index] = value;
-        onSettle?.(index, null);
+        results[index] = await task();
       } catch (error) {
-        onSettle?.(index, error);
-        if (failFast) {
-          // First failure rejects the batch; later in-flight failures are
-          // swallowed (the batch is already rejecting) to avoid unhandled rejections.
-          if (!aborted) {
-            aborted = true;
-            throw error;
-          }
-          return;
-        }
         results[index] = null;
+        if (!failFast) return;
+        failures.push(error);
+        if (failures.length === 1) onFailFast?.();
       }
-    }
-  };
+    }),
+  );
 
-  await Promise.all(Array.from({ length: limit }, () => worker()));
+  if (failures.length > 0) throw failures[0];
   return results;
 };
