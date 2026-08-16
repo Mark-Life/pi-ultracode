@@ -98,6 +98,8 @@ export type AgentProgress = {
   promptPreview?: string;
   resultPreview?: string;
   error?: string;
+  /** Served from a prior run's journal: nothing was spawned and nothing billed. */
+  replayed?: boolean;
 };
 
 export type ProgressEntry = PhaseProgress | AgentProgress;
@@ -120,6 +122,12 @@ export type UltracodeRunRecord = {
   progress: ProgressEntry[];
   result?: unknown;
   error?: string;
+  /** Run id this run resumed from, when it replayed an earlier journal. */
+  resumedFrom?: string;
+  /** How many agents were served from that journal instead of spawned. */
+  replayedAgents?: number;
+  /** Script args this run was started with, so a resume can reuse them. */
+  args?: unknown;
 };
 
 /** The globals injected into an ultracode script's scope. */

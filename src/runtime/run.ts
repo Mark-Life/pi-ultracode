@@ -2,12 +2,24 @@
  * UltracodeRun — owns the state of one ultracode execution: phases, logs, the
  * progress timeline, usage totals, persistence, and the injected runtime API
  * (agent / parallel / phase / log).
+ *
+ * Every agent() call is journaled to `journal.jsonl` before its promise
+ * resolves. When a `replay` store is supplied, a call whose content key is
+ * already in that journal returns the recorded result: no permit, no child, no
+ * billing — and the same line is journaled forward into this run.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentProgressPatch, runAgent } from "./agent.ts";
+import {
+  agentKey,
+  type JournalWriter,
+  openJournal,
+  type ReplayStore,
+  safeStringify,
+} from "./journal.ts";
 import { defaultConcurrency, runBounded } from "./parallel.ts";
 import {
   type AgentOptions,
@@ -68,24 +80,9 @@ const createSemaphore = (limit: number) => {
   return { acquire };
 };
 
-/** Last-resort serializer: survives cycles, `Map`/`Set` and `BigInt`. */
-const safeStringify = (value: unknown): string => {
-  const seen = new WeakSet<object>();
-  return JSON.stringify(
-    value,
-    (_key, v: unknown) => {
-      if (typeof v === "bigint") return `${v}`;
-      if (v instanceof Map) return Object.fromEntries(v);
-      if (v instanceof Set) return [...v];
-      if (typeof v === "object" && v !== null) {
-        if (seen.has(v)) return "[circular]";
-        seen.add(v);
-      }
-      return v;
-    },
-    2,
-  );
-};
+/** Text form of a replayed value, for the progress preview. */
+const asText = (value: unknown): string =>
+  typeof value === "string" ? value : safeStringify(value, 0);
 
 export interface UltracodeRunOptions {
   runId: string;
@@ -95,6 +92,10 @@ export interface UltracodeRunOptions {
   /** Sink for human-readable progress lines. */
   emit: (line: string) => void;
   concurrency?: number;
+  /** Prior run's journal; hits skip the spawn entirely. */
+  replay?: ReplayStore;
+  /** Run id the journal came from, recorded for the summary. */
+  resumedFrom?: string;
 }
 
 export class UltracodeRun {
@@ -108,13 +109,17 @@ export class UltracodeRun {
   /** Next phase index to hand out. */
   private phaseCount = 0;
   private agentSeq = 0;
+  private replayedCount = 0;
   private writeTimer?: ReturnType<typeof setTimeout>;
+  private readonly replay?: ReplayStore;
+  private readonly journal: JournalWriter;
 
   constructor(opts: UltracodeRunOptions) {
     this.cwd = opts.cwd;
     this.signal = opts.signal;
     this.emit = opts.emit;
     this.semaphore = createSemaphore(opts.concurrency ?? defaultConcurrency());
+    this.replay = opts.replay;
     this.record = {
       runId: opts.runId,
       ultracodeName: opts.runId,
@@ -128,6 +133,10 @@ export class UltracodeRun {
       logs: [],
       progress: [],
     };
+    if (opts.resumedFrom) this.record.resumedFrom = opts.resumedFrom;
+    this.journal = openJournal(path.join(this.runDir(), "journal.jsonl"), (message) =>
+      this.emit(`  ⚠ journal write failed: ${message} (resume will not see this run)`),
+    );
   }
 
   setMeta(meta: UltracodeMeta): void {
@@ -180,6 +189,9 @@ export class UltracodeRun {
     // A failFast sibling already sank this batch: start nothing new.
     if (scopes.some((scope) => scope.cancel.signal.aborted)) return null;
 
+    const key = agentKey(prompt, options);
+    const hit = this.replay?.take(key);
+
     const index = this.agentSeq++;
     const phaseIndex = options.phase ? this.resolvePhase(options.phase) : this.currentPhase();
     const label = options.label ?? `agent-${index}`;
@@ -196,6 +208,36 @@ export class UltracodeRun {
     };
     this.record.progress.push(entry);
     this.record.agentCount++;
+
+    if (hit) {
+      // Nothing is spawned and no permit is taken: the result already exists.
+      entry.state = hit.ok ? "done" : "failed";
+      entry.replayed = true;
+      entry.attempt = hit.attempts;
+      entry.endedAt = entry.queuedAt;
+      entry.durationMs = 0;
+      if (hit.ok) entry.resultPreview = preview(asText(hit.value), 160);
+      else entry.error = hit.error ?? "replayed failure";
+      this.replayedCount++;
+      this.record.replayedAgents = this.replayedCount;
+      // Journaled forward, so resuming this run replays the same prefix again.
+      this.journal.appendResult({
+        key,
+        agentIndex: index,
+        label,
+        ok: hit.ok,
+        value: hit.ok ? hit.value : null,
+        error: hit.error,
+        attempts: hit.attempts,
+        tokens: hit.tokens,
+        cost: hit.cost,
+        toolCalls: hit.toolCalls,
+        durationMs: hit.durationMs,
+      });
+      this.emit(`  ⟲ ${label}  replayed${hit.ok ? "" : " (failed then)"}`);
+      this.scheduleRecordWrite();
+      return hit.ok ? hit.value : null;
+    }
 
     let spawns = 0;
     const onProgress = (patch: AgentProgressPatch): void => {
@@ -225,6 +267,7 @@ export class UltracodeRun {
     try {
       release = await this.semaphore.acquire();
       if (child.signal.aborted) throw new Error("canceled before start");
+      this.journal.appendStarted({ key, agentIndex: index, label });
       const result = await runAgent(prompt, options, options.cwd ?? this.cwd, child.signal, onProgress);
       entry.endedAt = Date.now();
       entry.durationMs = entry.endedAt - (entry.startedAt ?? entry.queuedAt);
@@ -233,6 +276,18 @@ export class UltracodeRun {
       this.record.totalTokens += result.usage.totalTokens;
       this.record.totalCost += result.usage.cost;
       this.record.totalToolCalls += result.toolCalls;
+      this.journal.appendResult({
+        key,
+        agentIndex: index,
+        label,
+        ok: true,
+        value: result.value,
+        attempts: result.attempts,
+        tokens: result.usage.totalTokens,
+        cost: result.usage.cost,
+        toolCalls: result.toolCalls,
+        durationMs: entry.durationMs,
+      });
       this.emit(
         `  ✓ ${label}  ${fmtTokens(result.usage.totalTokens)} tok  $${result.usage.cost.toFixed(4)}` +
           `  ${result.toolCalls} tools  ${Math.round((entry.durationMs ?? 0) / 1000)}s`,
@@ -245,6 +300,23 @@ export class UltracodeRun {
       entry.durationMs = entry.endedAt - (entry.startedAt ?? entry.queuedAt);
       entry.state = "failed";
       entry.error = (error as Error).message;
+      // A cancelled call is not a result. Journaling it would make the resume
+      // of a killed run replay `null` here instead of doing the work.
+      if (!child.signal.aborted) {
+        this.journal.appendResult({
+          key,
+          agentIndex: index,
+          label,
+          ok: false,
+          value: null,
+          error: entry.error,
+          attempts: entry.attempt,
+          tokens: entry.tokens,
+          cost: entry.cost,
+          toolCalls: entry.toolCalls,
+          durationMs: entry.durationMs,
+        });
+      }
       this.emit(`  ✗ ${label}  ${preview((error as Error).message, 120)}`);
       return null;
     } finally {
@@ -274,6 +346,8 @@ export class UltracodeRun {
 
   /** Build the globals injected into the ultracode script. */
   buildApi(args: unknown): UltracodeRuntimeApi {
+    // Recorded so a resume of this run can reuse the same args.
+    if (args !== undefined) this.record.args = args;
     return { agent: this.agent, parallel: this.parallel, phase: this.phase, log: this.log, args };
   }
 
@@ -339,7 +413,7 @@ export class UltracodeRun {
     this.writeTimer.unref?.();
   };
 
-  /** Agents seen so far, by outcome. */
+  /** Agents seen so far, by outcome. Replayed hits also count under their state. */
   agentOutcomes() {
     let done = 0;
     let failed = 0;
@@ -350,7 +424,13 @@ export class UltracodeRun {
       else if (entry.state === "failed") failed++;
       else unfinished++;
     }
-    return { done, failed, unfinished, total: done + failed + unfinished };
+    return {
+      done,
+      failed,
+      unfinished,
+      replayed: this.replayedCount,
+      total: done + failed + unfinished,
+    };
   }
 
   finalize(status: UltracodeRunRecord["status"], result?: unknown, error?: string): void {

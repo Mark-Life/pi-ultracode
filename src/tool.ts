@@ -9,9 +9,11 @@
  */
 
 import * as crypto from "node:crypto";
+import * as path from "node:path";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import { type ExtensionContext, defineTool } from "@earendil-works/pi-coding-agent";
+import { type ReplayStore, loadJournal } from "./runtime/journal.ts";
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
@@ -45,6 +47,36 @@ const treeOpts = (expanded: boolean) =>
 
 const genRunId = (): string => `uc_${crypto.randomUUID().slice(0, 11)}`;
 
+/**
+ * Open a prior run's journal for replay. An id with no usable journal is
+ * refused: resuming into a live re-run of everything would bill twice over.
+ */
+const openReplay = (
+  cwd: string,
+  runId: string,
+  retryFailed: boolean,
+): { replay: ReplayStore; loaded: number; skipped: number } | { error: string } => {
+  // Leading dot excluded so `..` cannot walk out of the runs directory.
+  if (!/^\w[\w.-]*$/.test(runId)) return { error: `Not a valid ultracode run id: ${runId}` };
+  const file = path.resolve(cwd, ".pi", "ultracode", "runs", runId, "journal.jsonl");
+  let replay: ReplayStore;
+  try {
+    replay = loadJournal(file, { retryFailed });
+  } catch {
+    return { error: `Cannot resume ${runId}: no journal at ${file}` };
+  }
+  const { loaded, skipped } = replay.stats();
+  if (loaded === 0) {
+    return {
+      error:
+        `Cannot resume ${runId}: its journal holds no reusable agent results` +
+        `${retryFailed ? " once resumeRetryFailed drops the failed ones" : ""}. ` +
+        "Run the script without resumeFromRunId.",
+    };
+  }
+  return { replay, loaded, skipped };
+};
+
 const PARAMS = Type.Object({
   script: Type.String({
     description:
@@ -64,6 +96,23 @@ const PARAMS = Type.Object({
       description: "Optional JSON value exposed to the script as the `args` global.",
     }),
   ),
+  resumeFromRunId: Type.Optional(
+    Type.String({
+      description:
+        "Run id of an earlier Ultracode run (printed in its result). The script runs again " +
+        "from the top, but every agent call whose prompt and options are unchanged is served " +
+        "from that run's journal instead of being spawned. Replay stops at the first call " +
+        "that changed; everything after it runs live. Use this after editing a script that " +
+        "partly succeeded, so the finished work is not paid for twice.",
+    }),
+  ),
+  resumeRetryFailed: Type.Optional(
+    Type.Boolean({
+      description:
+        "With resumeFromRunId: re-run the agents that failed in that run instead of " +
+        "replaying their failures. Successful calls are still reused.",
+    }),
+  ),
 });
 
 const TOOL_DESCRIPTION = [
@@ -77,6 +126,11 @@ const TOOL_DESCRIPTION = [
   "The script runs in an async function with only the ultracode globals bound. Keep",
   "intermediate results in plain variables; push all side effects into spawned",
   "agents (they run with their own tools/permissions). Return one final value.",
+  "",
+  "Scripts must be replayable, so `Date.now()`, argless `new Date()` and `Math.random()`",
+  "throw inside them: pass a timestamp through `args`, or stamp the result afterwards.",
+  "Each run journals its agent results, so an edited script can be re-run with",
+  "`resumeFromRunId` set to the previous run id to reuse the unchanged prefix.",
 ].join("\n");
 
 /**
@@ -93,6 +147,8 @@ export const createUltracodeTool = (defaultCwd: string) =>
     promptGuidelines: [
       "Reach for Ultracode when a task decomposes into many independent sub-tasks whose results merge — not for a single lookup or edit.",
       "The script must `export const meta = {...}` as a pure literal and `return` its final value.",
+      "No `Date.now()`, argless `new Date()` or `Math.random()` in a script — they throw, because a resumed run has to replay identically.",
+      "After a partial failure, fix the script and re-run it with `resumeFromRunId` set to the failed run id rather than starting from scratch.",
     ],
     parameters: PARAMS,
     executionMode: "sequential",
@@ -111,6 +167,22 @@ export const createUltracodeTool = (defaultCwd: string) =>
         return { content: [{ type: "text", text: msg }], details: { error: msg } };
       }
 
+      let replay: ReplayStore | undefined;
+      let resumeNote: string | undefined;
+      if (params.resumeFromRunId) {
+        const opened = openReplay(cwd, params.resumeFromRunId, params.resumeRetryFailed === true);
+        if ("error" in opened) {
+          return {
+            content: [{ type: "text", text: opened.error }],
+            details: { error: opened.error },
+          };
+        }
+        replay = opened.replay;
+        resumeNote =
+          `  ⟲ resuming ${params.resumeFromRunId}: up to ${opened.loaded} results reused` +
+          `${opened.skipped > 0 ? ` (${opened.skipped} unreadable journal lines skipped, so the replay may stop early)` : ""}`;
+      }
+
       // Own controller, following the host signal when there is one, so
       // `/ultracodes cancel` and the overlay can stop a tool-driven run too.
       const runId = genRunId();
@@ -126,6 +198,8 @@ export const createUltracodeTool = (defaultCwd: string) =>
         scriptPath: "<inline>",
         cwd,
         signal: controller.signal,
+        replay,
+        resumedFrom: params.resumeFromRunId,
         emit: (line) => {
           transcript.push(line);
           onUpdate?.({
@@ -136,6 +210,7 @@ export const createUltracodeTool = (defaultCwd: string) =>
       });
       run.setMeta(meta);
       run.saveScript(script);
+      if (resumeNote) transcript.push(resumeNote);
       registerRun(run.record);
 
       try {
