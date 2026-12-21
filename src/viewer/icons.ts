@@ -5,7 +5,7 @@
  * smoke tests.
  */
 
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import type { AgentProgress, UltracodeRunRecord } from "../runtime/types.ts";
 
 /** Braille spinner frames, kept for the run-status glyph in list rows. */
@@ -44,7 +44,7 @@ const normOpts = (
  */
 export const agentStateIcon = (
   state: AgentProgress["state"],
-  theme: Theme,
+  theme: ExtensionTheme,
   opts?: IconOpts,
 ): string => {
   const { selected, active } = normOpts(opts);
@@ -67,7 +67,7 @@ export const agentStateIcon = (
 export const phaseMark = (
   positionNumber: number,
   allDone: boolean,
-  theme: Theme,
+  theme: ExtensionTheme,
   selected: boolean,
 ): string =>
   allDone
@@ -77,7 +77,7 @@ export const phaseMark = (
 /** Glyph for the overall run status, themed by color (run-list rows). */
 export const runStatusIcon = (
   status: UltracodeRunRecord["status"],
-  theme: Theme,
+  theme: ExtensionTheme,
   spinnerFrame = 0,
 ): string => {
   switch (status) {

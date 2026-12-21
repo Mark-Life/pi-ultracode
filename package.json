@@ -37,11 +37,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "typebox": "1.1.38"
-  },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^0.80.2",
+    "@oh-my-pi/omptype": "^19.8.6",
+    "@oh-my-pi/pi-coding-agent": "^19.8.6",
+    "@oh-my-pi/pi-tui": "^19.8.6",
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   }
