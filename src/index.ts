@@ -13,8 +13,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import type { Component, TUI } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionTheme,
+  ExtensionUiHost,
+  ExtensionWidgetContent,
+} from "@oh-my-pi/pi-coding-agent";
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
@@ -24,6 +29,12 @@ import { RunTreeComponent } from "./viewer/render.ts";
 import { registerRun, unregisterRun } from "./viewer/registry.ts";
 
 const CANDIDATE_SUFFIXES = ["", ".js", ".mjs", ".ultracode.js"];
+
+/** Upstream pi command contexts may carry the run's abort signal; omp's type omits it. */
+const commandSignal = (ctx: ExtensionCommandContext): AbortSignal | undefined => {
+  if ("signal" in ctx && ctx.signal instanceof AbortSignal) return ctx.signal;
+  return undefined;
+};
 
 /** Resolve an ultracode path argument against cwd and `.pi/ultracode`. */
 const resolveScriptPath = (cwd: string, arg: string): string | null => {
@@ -79,7 +90,7 @@ const ui = {
   widget: (
     ctx: ExtensionCommandContext,
     key: string,
-    content: ((tui: TUI, theme: Theme) => Component & { dispose?(): void }) | undefined,
+    content: ExtensionWidgetContent,
     options?: { placement?: "aboveEditor" | "belowEditor" },
   ) => {
     try {
@@ -156,7 +167,7 @@ const runUltracodeCommand = async (
     runId: genRunId(),
     scriptPath,
     cwd: ctx.cwd,
-    signal: ctx.signal,
+    signal: commandSignal(ctx),
     emit: (line) => {
       transcript.push(line);
       const last = line.trim();
@@ -178,7 +189,7 @@ const runUltracodeCommand = async (
       ui.widget(
         ctx,
         widgetKey,
-        (_tui, theme) => {
+        (_ui: ExtensionUiHost, theme: ExtensionTheme) => {
           const comp = new RunTreeComponent(run.record, theme, { tail: 5 });
           comp.setSpinnerFrame(frame);
           return comp;
@@ -210,7 +221,7 @@ const runUltracodeCommand = async (
     result = await runUltracodeScript(source, run.buildApi(scriptArgs));
     run.finalize("completed", result);
   } catch (e) {
-    const aborted = ctx.signal?.aborted;
+    const aborted = commandSignal(ctx)?.aborted;
     run.finalize(aborted ? "aborted" : "failed", undefined, (e as Error).message);
     cleanup();
     const head = aborted ? "aborted" : "failed";
@@ -271,10 +282,7 @@ const listUltracodeRuns = async (ctx: ExtensionCommandContext): Promise<void> =>
 const browseUltracodes = async (ctx: ExtensionCommandContext): Promise<void> => {
   if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
     try {
-      await ctx.ui.custom(createUltracodeBrowser(ctx.cwd), {
-        overlay: true,
-        overlayOptions: { width: "80%", maxHeight: "80%" },
-      });
+      await ctx.ui.custom(createUltracodeBrowser(ctx.cwd), { overlay: true });
       return;
     } catch {
       /* fall back to the listing dump below */

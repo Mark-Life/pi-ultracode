@@ -7,8 +7,8 @@
  * the passed Theme (tolerating a stub theme in headless tests).
  */
 
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import type {
   AgentProgress,
   PhaseProgress,
@@ -68,7 +68,7 @@ const fmtTokens = (n: number): string => {
 
 /** Clip one line to width, ANSI-safe, skipping work when it already fits. */
 const clip = (line: string, width: number): string =>
-  visibleWidth(line) > width ? truncateToWidth(line, Math.max(0, width)) : line;
+  visibleWidth(line) > width ? truncate(line, Math.max(0, width)) : line;
 
 /**
  * Position (in the ordered phase list) of the phase to auto-follow: the phase
@@ -140,7 +140,7 @@ const phaseRow = (
   position: number,
   agents: AgentProgress[],
   selected: boolean,
-  theme: Theme,
+  theme: ExtensionTheme,
   innerWidth: number,
 ): string => {
   const own = agents.filter((a) => a.phaseIndex === phase.index);
@@ -152,7 +152,7 @@ const phaseRow = (
   const budget = Math.max(0, innerWidth - 4 - visibleWidth(counts));
   const title =
     visibleWidth(phase.title) > budget
-      ? truncateToWidth(phase.title, budget, "…")
+      ? truncate(phase.title, budget, "…")
       : phase.title;
   const left = `${prefix}${mark} ${theme.fg(selected ? "accent" : "text", title)}`;
   const right = theme.fg(selected ? "accent" : "muted", counts);
@@ -166,7 +166,7 @@ const agentRow = (
   active: boolean,
   labelCol: number,
   modelCol: number,
-  theme: Theme,
+  theme: ExtensionTheme,
   innerWidth: number,
 ): string => {
   const prefix = selected ? theme.fg("accent", "❯") : " ";
@@ -205,7 +205,7 @@ const buildPhaseRows = (
   phases: PhaseProgress[],
   agents: AgentProgress[],
   selectedPhase: number,
-  theme: Theme,
+  theme: ExtensionTheme,
   innerWidth: number,
   window: number,
 ): string[] => {
@@ -221,7 +221,7 @@ const buildPhaseRows = (
 const buildAgentRows = (
   agents: AgentProgress[],
   selectedAgent: number,
-  theme: Theme,
+  theme: ExtensionTheme,
   innerWidth: number,
   window: number,
 ): string[] => {
@@ -254,7 +254,7 @@ const buildAgentRows = (
 /** Narrow-width fallback: a clean single-column phase/agent list. */
 const singleColumn = (
   record: UltracodeRunRecord,
-  theme: Theme,
+  theme: ExtensionTheme,
   width: number,
   selectedPhase: number,
   window: number,
@@ -295,7 +295,7 @@ const singleColumn = (
  */
 export const renderUltracodePanes = (
   record: UltracodeRunRecord,
-  theme: Theme,
+  theme: ExtensionTheme,
   width: number,
   opts?: PaneOpts,
 ): string[] => {

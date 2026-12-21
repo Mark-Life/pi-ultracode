@@ -6,8 +6,7 @@
  * state is the spinner frame (kept for cache keying / future glyphs).
  */
 
-import type { Component } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionRows, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import type { UltracodeRunRecord } from "../runtime/types.ts";
 import { activePhaseIndex, renderUltracodePanes } from "./panes.ts";
 
@@ -29,7 +28,7 @@ type RenderOpts = {
  */
 export const renderRunLines = (
   record: UltracodeRunRecord,
-  theme: Theme,
+  theme: ExtensionTheme,
   width: number,
   opts?: RenderOpts,
 ): string[] =>
@@ -42,17 +41,17 @@ export const renderRunLines = (
 /**
  * Component wrapper over `renderRunLines`, holding a mutable record ref so
  * re-paints show live progress. Auto-follows the active phase; no keyboard
- * state. Used where a Component (tool renderResult, below-editor widget) is
- * required instead of `string[]`. The line cache is keyed by width + frame.
+ * state. Returned as an `ExtensionRows` view from tool renderResult and the
+ * below-editor widget. The line cache is keyed by width + frame.
  */
-export class RunTreeComponent implements Component {
+export class RunTreeComponent implements ExtensionRows {
   private record: UltracodeRunRecord;
-  private readonly theme: Theme;
+  private readonly theme: ExtensionTheme;
   private readonly opts: RenderOpts;
   private frame = 0;
   private cache?: { width: number; frame: number; lines: string[] };
 
-  constructor(record: UltracodeRunRecord, theme: Theme, opts?: RenderOpts) {
+  constructor(record: UltracodeRunRecord, theme: ExtensionTheme, opts?: RenderOpts) {
     this.record = record;
     this.theme = theme;
     this.opts = opts ?? {};
@@ -80,9 +79,5 @@ export class RunTreeComponent implements Component {
     });
     this.cache = { width, frame: this.frame, lines };
     return lines;
-  }
-
-  invalidate(): void {
-    this.cache = undefined;
   }
 }

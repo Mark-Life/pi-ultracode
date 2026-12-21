@@ -1,5 +1,5 @@
 /**
- * Surface 3: the `/ultracodes` overlay browser. Entry view is a SelectList of
+ * Surface 3: the `/ultracodes` overlay browser. Entry view is a run picker of
  * merged live (registry) + on-disk runs; opening a row drills into a navigable
  * two-pane "Phases | Agents" UltracodeView (with an agent detail sub-view) built
  * on `renderUltracodePanes`. Consumed by `ctx.ui.custom` as a focusable overlay.
@@ -7,23 +7,13 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-  type Component,
-  type KeybindingsManager,
-  SelectList,
-  type SelectItem,
-  type TUI,
-  matchesKey,
-  truncateToWidth,
-  visibleWidth,
-  wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
-import {
-  DynamicBorder,
-  type Theme,
-  type ThemeColor,
-  getSelectListTheme,
-} from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionRows,
+  ExtensionTheme,
+  ExtensionUiHost,
+  KeybindingsManager,
+} from "@oh-my-pi/pi-coding-agent";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type {
   AgentProgress,
   PhaseProgress,
@@ -41,11 +31,34 @@ const PREVIEW_LINES = 8;
 
 /** Clip one line to width, ANSI-safe, skipping work when it already fits. */
 const clip = (line: string, width: number): string =>
-  visibleWidth(line) > width ? truncateToWidth(line, Math.max(0, width)) : line;
+  visibleWidth(line) > width ? truncate(line, Math.max(0, width)) : line;
 
 /** Clamp a number into the inclusive [lo, hi] range. */
 const clamp = (v: number, lo: number, hi: number): number =>
   Math.max(lo, Math.min(hi, v));
+
+/**
+ * Map raw terminal input to a logical key name. Handles plain bytes, legacy
+ * arrows, and the CSI-u forms omp's kitty keyboard mode emits for escape,
+ * enter, tab and modified keys.
+ */
+const keyName = (data: string): string | undefined => {
+  const csi = /^\x1b\[(\d+)(?::\d+)*(?:;\d+(?::\d+)?)?u$/.exec(data);
+  if (csi) {
+    const cp = Number(csi[1]);
+    if (cp === 27) return "escape";
+    if (cp === 13) return "enter";
+    if (cp === 9) return "tab";
+    if (cp >= 32 && cp < 127) return String.fromCodePoint(cp);
+    return undefined;
+  }
+  if (data === "\x1b") return "escape";
+  if (data === "\r" || data === "\n" || data === "\x1bOM") return "enter";
+  if (data === "\t") return "tab";
+  const arrow = /^(?:\x1b\[(?:1;\d+(?::\d+)?)?|\x1bO)([ABCD])$/.exec(data);
+  if (arrow) return { A: "up", B: "down", C: "right", D: "left" }[arrow[1]!];
+  return data.length === 1 ? data : undefined;
+};
 
 /** Compact token formatter: 1234 -> "1.2k", 2_000_000 -> "2.0M". */
 const fmtTokens = (n: number): string => {
@@ -102,14 +115,14 @@ const mergeRuns = (cwd: string): UltracodeRunRecord[] => {
   return [...byId.values()].sort((a, b) => b.startTime - a.startTime);
 };
 
-/** One-line SelectList label for a run row. */
-const rowLabel = (rec: UltracodeRunRecord, theme: Theme): string =>
+/** One-line picker label for a run row. */
+const rowLabel = (rec: UltracodeRunRecord, theme: ExtensionTheme): string =>
   `${runStatusIcon(rec.status, theme)} ${rec.ultracodeName}  ` +
   `${rec.agentCount} agents · ${fmtTokens(rec.totalTokens)} tok · ` +
   `$${(rec.totalCost ?? 0).toFixed(4)} · ${elapsedSecs(rec)}s`;
 
 /** Theme color for an agent's lifecycle state. */
-const stateColor = (state: AgentProgress["state"]): ThemeColor =>
+const stateColor = (state: AgentProgress["state"]): string =>
   state === "done" ? "success" : state === "failed" ? "error" : state === "running" ? "accent" : "dim";
 
 /**
@@ -126,7 +139,7 @@ const wrapPreview = (text: string, width: number, maxLines: number): string[] =>
       cur = cand;
     } else {
       if (cur) lines.push(cur);
-      cur = visibleWidth(w) > width ? truncateToWidth(w, width) : w;
+      cur = visibleWidth(w) > width ? truncate(w, width) : w;
     }
     if (lines.length >= maxLines) break;
   }
@@ -135,7 +148,7 @@ const wrapPreview = (text: string, width: number, maxLines: number): string[] =>
 };
 
 /** Build the bordered detail rows for one agent. */
-const agentDetailRows = (a: AgentProgress, theme: Theme, innerWidth: number): string[] => {
+const agentDetailRows = (a: AgentProgress, theme: ExtensionTheme, innerWidth: number): string[] => {
   const rows: string[] = [];
   rows.push(theme.bold(theme.fg("text", a.label)));
   rows.push(
@@ -178,7 +191,7 @@ const agentDetailRows = (a: AgentProgress, theme: Theme, innerWidth: number): st
  * toggles between the panes and a per-agent detail sub-view; `onExit` runs on
  * `esc` from the panes (return to the picker or close the overlay).
  */
-export class UltracodeView implements Component {
+export class UltracodeView implements ExtensionRows {
   private focusedPane: "phases" | "agents" = "phases";
   private phaseIdx = 0;
   private agentIdx = 0;
@@ -187,11 +200,11 @@ export class UltracodeView implements Component {
 
   constructor(
     private readonly record: UltracodeRunRecord,
-    private readonly theme: Theme,
-    private readonly tui: TUI,
+    private readonly theme: ExtensionTheme,
+    private readonly ui: ExtensionUiHost,
     private readonly onExit: () => void,
   ) {
-    this.timer = setInterval(() => this.tui.requestRender(), REFRESH_MS);
+    this.timer = setInterval(() => this.ui.requestRender(), REFRESH_MS);
     this.timer.unref?.();
   }
 
@@ -209,20 +222,21 @@ export class UltracodeView implements Component {
   };
 
   handleInput(data: string): void {
+    const key = keyName(data)?.toLowerCase();
     if (this.mode === "detail") {
-      if (matchesKey(data, "escape")) {
+      if (key === "escape") {
         this.mode = "panes";
-        this.tui.requestRender();
+        this.ui.requestRender();
       }
       return;
     }
 
-    if (matchesKey(data, "escape")) {
+    if (key === "escape") {
       this.onExit();
       return;
     }
-    if (matchesKey(data, "up") || matchesKey(data, "down")) {
-      const delta = matchesKey(data, "up") ? -1 : 1;
+    if (key === "up" || key === "k" || key === "down" || key === "j") {
+      const delta = key === "up" || key === "k" ? -1 : 1;
       if (this.focusedPane === "phases") {
         const phases = phasesOf(this.record);
         this.phaseIdx = clamp(this.phaseIdx + delta, 0, Math.max(0, phases.length - 1));
@@ -231,23 +245,23 @@ export class UltracodeView implements Component {
         const max = Math.max(0, this.phaseAgents().length - 1);
         this.agentIdx = clamp(this.agentIdx + delta, 0, max);
       }
-      this.tui.requestRender();
+      this.ui.requestRender();
       return;
     }
-    if (matchesKey(data, "right") || matchesKey(data, "tab") || data === "l") {
+    if (key === "right" || key === "tab" || key === "l") {
       this.focusedPane = "agents";
       this.reclamp();
-      this.tui.requestRender();
+      this.ui.requestRender();
       return;
     }
-    if (matchesKey(data, "left") || data === "h") {
+    if (key === "left" || key === "h") {
       this.focusedPane = "phases";
-      this.tui.requestRender();
+      this.ui.requestRender();
       return;
     }
-    if (matchesKey(data, "enter") && this.focusedPane === "agents" && this.phaseAgents()[this.agentIdx]) {
+    if (key === "enter" && this.focusedPane === "agents" && this.phaseAgents()[this.agentIdx]) {
       this.mode = "detail";
-      this.tui.requestRender();
+      this.ui.requestRender();
     }
   }
 
@@ -275,10 +289,6 @@ export class UltracodeView implements Component {
     });
   }
 
-  invalidate(): void {
-    /* renderUltracodePanes is pure; nothing cached to drop. */
-  }
-
   /** Stop the refresh ticker. */
   dispose(): void {
     clearInterval(this.timer);
@@ -286,47 +296,37 @@ export class UltracodeView implements Component {
 }
 
 /**
- * Top-level overlay component: routes input and rendering between the run picker
- * (a SelectList of merged runs) and the UltracodeView for a chosen run. Returned
- * unchanged from `createUltracodeBrowser` so `ctx.ui.custom` keeps compiling.
+ * Top-level overlay view: routes input and rendering between the run picker
+ * and the UltracodeView for a chosen run. Returned from
+ * `createUltracodeBrowser` for `ctx.ui.custom`.
  */
-export class UltracodeBrowser implements Component {
+export class UltracodeBrowser implements ExtensionRows {
   private mode: "picker" | "view" = "picker";
   private runs: UltracodeRunRecord[] = [];
-  private list: SelectList;
+  private selectedIndex = 0;
   private view?: UltracodeView;
-  private readonly border: DynamicBorder;
   private readonly timer: ReturnType<typeof setInterval>;
 
   constructor(
     private readonly cwd: string,
-    private readonly tui: TUI,
-    private readonly theme: Theme,
+    private readonly ui: ExtensionUiHost,
+    private readonly theme: ExtensionTheme,
     private readonly done: () => void,
   ) {
-    this.border = new DynamicBorder((s) => theme.fg("border", s));
-    this.list = this.buildList();
-    this.timer = setInterval(() => this.tui.requestRender(), REFRESH_MS);
+    this.runs = mergeRuns(cwd);
+    this.timer = setInterval(() => this.ui.requestRender(), REFRESH_MS);
     this.timer.unref?.();
     if (this.runs.length === 1) this.openView(this.runs[0]!.runId, true);
   }
 
-  /** Build a SelectList over the current run set, restoring a selection if any. */
-  private buildList = (selectValue?: string): SelectList => {
+  /** Refresh the merged run set, restoring a selection if possible. */
+  private refreshRuns = (selectValue?: string): void => {
     this.runs = mergeRuns(this.cwd);
-    const items: SelectItem[] = this.runs.map((rec) => ({
-      value: rec.runId,
-      label: rowLabel(rec, this.theme),
-      description: rec.summary,
-    }));
-    const list = new SelectList(items, MAX_VISIBLE_ROWS, getSelectListTheme());
-    list.onSelect = (item) => this.openView(item.value, false);
-    list.onCancel = () => this.done();
-    if (selectValue) {
+    if (selectValue !== undefined) {
       const idx = this.runs.findIndex((r) => r.runId === selectValue);
-      if (idx >= 0) list.setSelectedIndex(idx);
+      if (idx >= 0) this.selectedIndex = idx;
     }
-    return list;
+    this.selectedIndex = clamp(this.selectedIndex, 0, Math.max(0, this.runs.length - 1));
   };
 
   /** Open the two-pane view for a run, preferring its live record reference. */
@@ -337,11 +337,11 @@ export class UltracodeBrowser implements Component {
     this.view = new UltracodeView(
       record,
       this.theme,
-      this.tui,
+      this.ui,
       direct ? () => this.done() : () => this.backToPicker(runId),
     );
     this.mode = "view";
-    this.tui.requestRender();
+    this.ui.requestRender();
   };
 
   /** Return from the view to the run picker, refreshing the run list. */
@@ -349,8 +349,8 @@ export class UltracodeBrowser implements Component {
     this.view?.dispose();
     this.view = undefined;
     this.mode = "picker";
-    this.list = this.buildList(selectValue);
-    this.tui.requestRender();
+    this.refreshRuns(selectValue);
+    this.ui.requestRender();
   };
 
   handleInput(data: string): void {
@@ -358,37 +358,64 @@ export class UltracodeBrowser implements Component {
       this.view.handleInput(data);
       return;
     }
-    if (matchesKey(data, "r")) {
-      this.list = this.buildList(this.list.getSelectedItem()?.value);
-      this.tui.requestRender();
+    const key = keyName(data)?.toLowerCase();
+    if (key === "up" || key === "k") {
+      this.selectedIndex = clamp(this.selectedIndex - 1, 0, Math.max(0, this.runs.length - 1));
+      this.ui.requestRender();
       return;
     }
-    this.list.handleInput(data);
+    if (key === "down" || key === "j") {
+      this.selectedIndex = clamp(this.selectedIndex + 1, 0, Math.max(0, this.runs.length - 1));
+      this.ui.requestRender();
+      return;
+    }
+    if (key === "r") {
+      this.refreshRuns(this.runs[this.selectedIndex]?.runId);
+      this.ui.requestRender();
+      return;
+    }
+    if (key === "escape") {
+      this.done();
+      return;
+    }
+    if (key === "enter") {
+      const rec = this.runs[this.selectedIndex];
+      if (rec) this.openView(rec.runId, false);
+    }
   }
 
   render(width: number): string[] {
     const inner = Math.max(1, width);
     if (this.mode === "view" && this.view) return this.view.render(width);
 
+    const borderRow = this.theme.fg("border", "─".repeat(inner));
     const lines: string[] = [];
     lines.push(this.theme.bold(clip("Ultracode runs", inner)));
-    lines.push(...this.border.render(inner));
-    lines.push(
-      ...(this.runs.length
-        ? this.list.render(inner)
-        : [this.theme.fg("muted", clip("No ultracode runs yet", inner))]),
-    );
-    lines.push(...this.border.render(inner));
+    lines.push(borderRow);
+    if (!this.runs.length) {
+      lines.push(this.theme.fg("muted", clip("No ultracode runs yet", inner)));
+    } else {
+      const start = clamp(
+        this.selectedIndex - Math.floor(MAX_VISIBLE_ROWS / 2),
+        0,
+        Math.max(0, this.runs.length - MAX_VISIBLE_ROWS),
+      );
+      const end = Math.min(this.runs.length, start + MAX_VISIBLE_ROWS);
+      for (let i = start; i < end; i++) {
+        const rec = this.runs[i]!;
+        const selected = i === this.selectedIndex;
+        const label = clip(rowLabel(rec, this.theme), Math.max(0, inner - 2));
+        lines.push(selected ? `${this.theme.fg("accent", "❯ ")}${label}` : `  ${label}`);
+        if (selected && rec.summary) {
+          lines.push(this.theme.fg("dim", clip(`  ${rec.summary}`, inner)));
+        }
+      }
+    }
+    lines.push(borderRow);
     lines.push(
       this.theme.fg("muted", clip("↑↓ select · enter open · r reload · esc close", inner)),
     );
     return lines;
-  }
-
-  invalidate(): void {
-    this.list.invalidate();
-    this.view?.invalidate();
-    this.border.invalidate();
   }
 
   /** Stop tickers (own + active view). */
@@ -400,9 +427,9 @@ export class UltracodeBrowser implements Component {
 
 /**
  * Factory consumable by `ctx.ui.custom`: binds a cwd and yields the overlay
- * component constructor expected by the custom() API.
+ * view constructor expected by the custom() API.
  */
 export const createUltracodeBrowser =
   (cwd: string) =>
-  (tui: TUI, theme: Theme, _keybindings: KeybindingsManager, done: (result: void) => void) =>
-    new UltracodeBrowser(cwd, tui, theme, () => done(undefined));
+  (ui: ExtensionUiHost, theme: ExtensionTheme, _keybindings: KeybindingsManager, done: (result: void) => void) =>
+    new UltracodeBrowser(cwd, ui, theme, () => done(undefined));

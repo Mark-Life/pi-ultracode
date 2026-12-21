@@ -1,12 +1,15 @@
 /**
  * Pure box / two-pane / header layout primitives for the ultracode viewer.
  * Every helper is ANSI-safe: widths are measured with `visibleWidth` and
- * clipping uses `truncateToWidth`, so styled (themed) strings keep their exact
+ * clipping uses `truncate`, so styled (themed) strings keep their exact
  * column footprint and never overflow the requested width.
  */
 
-import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+
+/** Theme color key accepted by `theme.fg` / `theme.bg`. */
+type ThemeColor = string;
 
 /** Clamp a number into the inclusive [lo, hi] range. */
 const clamp = (v: number, lo: number, hi: number): number =>
@@ -14,7 +17,7 @@ const clamp = (v: number, lo: number, hi: number): number =>
 
 /** Clip a string to an exact visible width with an ellipsis when truncated. */
 const clipEllipsis = (s: string, width: number): string =>
-  visibleWidth(s) > width ? truncateToWidth(s, Math.max(0, width), "…") : s;
+  visibleWidth(s) > width ? truncate(s, Math.max(0, width), "…") : s;
 
 /**
  * Pad (or truncate) a string to an EXACT visible width. `align: "right"` pushes
@@ -27,7 +30,7 @@ export const padTo = (
 ): string => {
   if (width <= 0) return "";
   const w = visibleWidth(s);
-  if (w > width) return truncateToWidth(s, width);
+  if (w > width) return truncate(s, width);
   const pad = " ".repeat(width - w);
   return align === "right" ? pad + s : s + pad;
 };
@@ -45,11 +48,11 @@ export const splitRow = (
 ): string => {
   if (width <= 0) return "";
   const rw = visibleWidth(right);
-  if (rw >= width) return truncateToWidth(right, width);
+  if (rw >= width) return truncate(right, width);
   const leftMax = width - rw - gap;
   if (leftMax <= 0) return padTo(right, width, "right");
   const leftClipped =
-    visibleWidth(left) > leftMax ? truncateToWidth(left, leftMax) : left;
+    visibleWidth(left) > leftMax ? truncate(left, leftMax) : left;
   const filler = " ".repeat(width - visibleWidth(leftClipped) - rw);
   return leftClipped + filler + right;
 };
@@ -63,7 +66,7 @@ export const box = (
   title: string,
   contentRows: string[],
   innerWidth: number,
-  theme: Theme,
+  theme: ExtensionTheme,
   opts?: { titleColor?: ThemeColor; borderColor?: ThemeColor },
 ): string[] => {
   const bc = opts?.borderColor ?? "borderMuted";
@@ -91,7 +94,7 @@ export const twoPane = (
   left: { title: string; rows: string[] },
   right: { title: string; rows: string[] },
   width: number,
-  theme: Theme,
+  theme: ExtensionTheme,
   opts?: { leftWidth?: number; gap?: number },
 ): string[] => {
   const gap = opts?.gap ?? 1;
@@ -114,7 +117,7 @@ export const headerLines = (
   name: string,
   description: string,
   rightMeta: string,
-  theme: Theme,
+  theme: ExtensionTheme,
   width: number,
 ): string[] => {
   const line1 = splitRow(

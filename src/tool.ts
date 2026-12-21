@@ -9,23 +9,19 @@
  */
 
 import * as crypto from "node:crypto";
-import { Type } from "typebox";
-import { Text } from "@earendil-works/pi-tui";
-import { type ExtensionContext, defineTool } from "@earendil-works/pi-coding-agent";
+import { Type } from "@oh-my-pi/omptype/typebox";
+import type {
+  ExtensionContext,
+  ExtensionRows,
+  ToolDefinition,
+} from "@oh-my-pi/pi-coding-agent";
+import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { extractMeta, runUltracodeScript } from "./runtime/loader.ts";
 import { UltracodeRun } from "./runtime/run.ts";
 import { buildSummary } from "./runtime/summary.ts";
 import type { UltracodeRunRecord } from "./runtime/types.ts";
 import { RunTreeComponent } from "./viewer/render.ts";
 import { registerRun, unregisterRun } from "./viewer/registry.ts";
-
-/** Per-row render state stashed on `ctx.state` (persists across re-renders). */
-type RenderState = {
-  component?: RunTreeComponent;
-  frame?: number;
-  ticker?: ReturnType<typeof setInterval>;
-  expandedKey?: boolean;
-};
 
 /** Narrow `result.details` to a real run record (vs. the early-error `{ error }`). */
 const isRunRecord = (d: unknown): d is UltracodeRunRecord =>
@@ -78,19 +74,14 @@ const TOOL_DESCRIPTION = [
  * Build the `Ultracode` tool definition. `defaultCwd` is used when the execution
  * context does not carry one.
  */
-export const createUltracodeTool = (defaultCwd: string) =>
-  defineTool({
+export const createUltracodeTool = (defaultCwd: string): ToolDefinition<typeof PARAMS> => ({
     name: "Ultracode",
     label: "Ultracode",
     description: TOOL_DESCRIPTION,
-    promptSnippet:
-      "Ultracode: author + run a JS script that fans out child agents (agent/parallel/phase/log) and returns one value.",
-    promptGuidelines: [
-      "Reach for Ultracode when a task decomposes into many independent sub-tasks whose results merge — not for a single lookup or edit.",
-      "The script must `export const meta = {...}` as a pure literal and `return` its final value.",
-    ],
     parameters: PARAMS,
-    executionMode: "sequential",
+    // omp mounts discoverable tools as bash commands by default; keep the
+    // model-facing tool top-level so scripts can be passed as structured JSON.
+    loadMode: "essential",
     execute: async (_toolCallId, params, signal, onUpdate, ctx: ExtensionContext) => {
       const cwd = ctx.cwd ?? defaultCwd;
       const script = params.script;
@@ -137,50 +128,21 @@ export const createUltracodeTool = (defaultCwd: string) =>
       }
     },
 
-    renderShell: "self",
+    renderCall: (_args, _options, theme): ExtensionRows => ({
+      render: () => [theme.fg("toolTitle", theme.bold("Ultracode"))],
+    }),
 
-    renderCall: (_args, theme) =>
-      new Text(theme.fg("toolTitle", theme.bold("Ultracode")), 0, 0),
-
-    renderResult: (result, options, theme, ctx) => {
+    renderResult: (result, options, theme): ExtensionRows => {
       const record = result.details;
       if (!isRunRecord(record)) {
         const text = result.content?.[0]?.type === "text" ? result.content[0].text : "";
-        return new Text(text, 0, 0);
+        return { render: (width) => (text ? wrap(text, width) : []) };
       }
-
-      const state = (ctx.state ?? {}) as RenderState;
-      const expanded = options.expanded;
-
-      let component =
-        state.component ??
-        (ctx.lastComponent instanceof RunTreeComponent ? ctx.lastComponent : undefined);
-      if (!component || state.expandedKey !== expanded) {
-        component = new RunTreeComponent(record, theme, treeOpts(expanded));
-        state.expandedKey = expanded;
-      }
-      component.setRecord(record);
-      component.setSpinnerFrame(state.frame ?? 0);
-      state.component = component;
-
-      if (options.isPartial) {
-        if (!state.ticker) {
-          const ticker = setInterval(() => {
-            state.frame = (state.frame ?? 0) + 1;
-            ctx.invalidate();
-          }, 100);
-          ticker.unref?.();
-          state.ticker = ticker;
-        }
-      } else if (state.ticker) {
-        clearInterval(state.ticker);
-        state.ticker = undefined;
-      }
-
-      ctx.state = state;
+      const component = new RunTreeComponent(record, theme, treeOpts(options.expanded));
+      component.setSpinnerFrame(options.spinnerFrame ?? 0);
       return component;
     },
-  });
+});
 
 /** Compact live view streamed while the ultracode runs. */
 const liveText = (name: string, transcript: string[]): string => {
